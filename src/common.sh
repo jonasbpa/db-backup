@@ -1,11 +1,15 @@
 # shellcheck shell=busybox
-# Helpers shared by entrypoint.sh, backup.sh, capture.sh and restore.sh.
+# Helpers shared by entrypoint.sh, backup.sh, capture.sh, restore.sh and pg-restore-all.sh.
 # Nothing here prints environment values: credentials stay out of the logs.
 
 LIB_DIR=${LIB_DIR:-/usr/local/lib/db-backup}
 STAGING=${BACKUP_STAGING:-/tmp/db-backup}
 STATE_DIR="$STAGING/state"
-# shellcheck disable=SC2034 # used by the scripts that source this file
+# shellcheck disable=SC2034 # these are used by the scripts that source this file
+OUTBOX="$STAGING/outbox"
+# shellcheck disable=SC2034
+LOCK_FILE=${BACKUP_LOCK_FILE:-$STATE_DIR/lock}
+# shellcheck disable=SC2034
 HEARTBEAT="$STATE_DIR/heartbeat"
 # shellcheck disable=SC2034
 ARCHIVE_SUFFIX=.tar.zst.age
@@ -31,17 +35,29 @@ is_uint() {
 }
 
 # Fills VAR from the file named by VAR_FILE when VAR itself is empty (Docker secrets convention).
+# Returns 1, without printing anything, when the file cannot be read.
 load_file_var() {
 	_name=$1
 	eval "_val=\${$_name:-} _file=\${${_name}_FILE:-}"
 	if [ -z "$_val" ] && [ -n "$_file" ]; then
-		[ -r "$_file" ] || die "${_name}_FILE points to an unreadable file"
-		_val=$(cat "$_file")
+		[ -r "$_file" ] || return 1
+		_val=$(cat "$_file") || return 1
 		export "$_name=$_val"
 	fi
+	return 0
 }
 
-# Common rclone flags: quiet, no bucket creation, no config file warning.
+# True when <path> lives on a tmpfs: the longest mount point containing it must be a tmpfs.
+on_tmpfs() {
+	awk -v p="$1" '
+		{ mp = $2; gsub(/\\040/, " ", mp) }
+		mp == "/" || p == mp || index(p, mp "/") == 1 {
+			if (length(mp) >= best) { best = length(mp); type = $3 }
+		}
+		END { exit type == "tmpfs" ? 0 : 1 }' /proc/mounts
+}
+
+# Common rclone flags: quiet, never create buckets.
 rclone_q() {
 	rclone --log-level ERROR --s3-no-check-bucket "$@"
 }
@@ -59,6 +75,29 @@ target_path() {
 	/* | *:*) printf '%s' "$1" ;;
 	*) printf '%s/%s' "$(target_root)" "$1" ;;
 	esac
+}
+
+# Exact archive file name pattern (ERE) of one backup name and tier, optionally with a repair
+# suffix (.r1, .r2, ...). Names are restricted to [A-Za-z0-9_-], so they need no escaping.
+archive_regex() { # archive_regex <name> <daily|weekly|monthly>
+	case "$2" in
+	daily) _p='[0-9]{8}T[0-9]{6}Z' ;;
+	weekly) _p='[0-9]{4}-W[0-9]{2}' ;;
+	monthly) _p='[0-9]{4}-[0-9]{2}' ;;
+	esac
+	printf '^%s-%s(\\.r[0-9]+)?\\.tar\\.zst\\.age$' "$1" "$_p"
+}
+
+# Prints the newest verified (marker present) archive of <name> in <tier>, given that tier's listing
+# on stdin.
+newest_verified() { # newest_verified <name> <tier>
+	_list=$(cat)
+	printf '%s\n' "$_list" | { grep -E "$(archive_regex "$1" "$2")" || true; } | sort -r | while read -r _f; do
+		if printf '%s\n' "$_list" | grep -Fx "$_f.sha256" >/dev/null; then
+			printf '%s\n' "$_f"
+			break
+		fi
+	done
 }
 
 # --- PostgreSQL clients -------------------------------------------------------------------------
@@ -98,6 +137,16 @@ pg_server_major() {
 
 # --- Monitoring ---------------------------------------------------------------------------------
 
+# http_send <url> [body] [content-type]. Errors are discarded so the URL (a credential) is never
+# printed.
+http_send() {
+	if [ -n "${2:-}" ]; then
+		wget -q -O /dev/null -T 15 --header "Content-Type: ${3:-text/plain}" --post-data "$2" "$1" 2>/dev/null
+	else
+		wget -q -O /dev/null -T 15 "$1" 2>/dev/null
+	fi
+}
+
 # hc_ping [start|fail|""] [body]. Never logs the URL: the ping UUID is a credential.
 hc_ping() {
 	[ -n "${HC_PING_URL:-}" ] || return 0
@@ -106,11 +155,7 @@ hc_ping() {
 	[ -n "${RUN_ID:-}" ] && _url="$_url?rid=$RUN_ID"
 	_try=1
 	while [ "$_try" -le 3 ]; do
-		if [ -n "${2:-}" ]; then
-			wget -q -O /dev/null -T 15 --post-data "$2" "$_url" 2>/dev/null && return 0
-		else
-			wget -q -O /dev/null -T 15 "$_url" 2>/dev/null && return 0
-		fi
+		http_send "$_url" "${2:-}" && return 0
 		_try=$((_try + 1))
 		sleep 5
 	done
@@ -122,21 +167,23 @@ json_escape() {
 	printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
-# alert_failure <stage> <detail>. Posts a small JSON document; "text" and "content" make it render
-# directly in Slack-compatible and Discord webhooks.
-alert_failure() {
+# alert_event <event> <stage> <detail>. Posts a small JSON document; "text" and "content" make it
+# render directly in Slack-compatible and Discord webhooks. Callers pass fixed stage categories and
+# details without data or credentials.
+alert_event() {
 	[ -n "${ALERT_WEBHOOK_URL:-}" ] || return 0
-	_text=$(json_escape "db-backup ${BACKUP_NAME:-?} failed at stage $1: $2")
-	_body=$(printf '{"event":"backup_failed","name":"%s","stage":"%s","detail":"%s","time":"%s","text":"%s","content":"%s"}' \
-		"$(json_escape "${BACKUP_NAME:-}")" "$(json_escape "$1")" "$(json_escape "$2")" \
+	_text=$(json_escape "db-backup ${BACKUP_NAME:-?} $1 at stage $2: $3")
+	_body=$(printf '{"event":"%s","name":"%s","stage":"%s","detail":"%s","time":"%s","text":"%s","content":"%s"}' \
+		"$(json_escape "$1")" "$(json_escape "${BACKUP_NAME:-}")" "$(json_escape "$2")" "$(json_escape "$3")" \
 		"$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$_text" "$_text")
 	_try=1
 	while [ "$_try" -le 3 ]; do
-		wget -q -O /dev/null -T 15 --header 'Content-Type: application/json' --post-data "$_body" \
-			"$ALERT_WEBHOOK_URL" 2>/dev/null && return 0
+		http_send "$ALERT_WEBHOOK_URL" "$_body" application/json && return 0
 		_try=$((_try + 1))
 		sleep 5
 	done
-	log "warning: failure alert webhook did not accept the alert"
+	log "warning: alert webhook did not accept the $1 alert"
 	return 0
 }
+
+alert_failure() { alert_event backup_failed "$1" "$2"; }

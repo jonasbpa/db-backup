@@ -5,6 +5,7 @@
 #   schedule         (default) run a backup every day at BACKUP_SCHEDULE (HH:MM, UTC)
 #   backup           run one backup now and exit
 #   restore ...      download, decrypt, verify and unpack an archive (restore.sh)
+#   pg-restore-all [dir]  load a restored archive into a fresh cluster (pg-restore-all.sh)
 #   list [tier]      list archives under BACKUP_TARGET (and BACKUP_PREFIX)
 #   pg <tool> ...    run psql, pg_restore, ... matching the server named by the PG* environment
 #   healthcheck      exit 0 while the scheduler is alive
@@ -29,6 +30,17 @@ schedule() {
 	child=
 	trap 'log "stopping"; [ -n "$child" ] && kill "$child" 2>/dev/null; exit 143' TERM INT
 
+	# True when today's slot has passed and the target holds no verified daily archive of today
+	# (a restart after the scheduled time, for example). An unreachable target counts as missed.
+	missed_today() {
+		today=$(date -u +%Y%m%d)
+		slot=$(date -u -D '%Y-%m-%d %H:%M' -d "$(date -u +%Y-%m-%d) $when" +%s)
+		[ "$(date -u +%s)" -ge "$slot" ] || return 1
+		[ -n "${BACKUP_TARGET:-}" ] && [ -n "${BACKUP_NAME:-}" ] || return 0
+		list=$(rclone_q lsf --files-only "$(target_path daily)/" 2>/dev/null) || return 0
+		! printf '%s\n' "$list" | grep -E "^${BACKUP_NAME}-${today}T[0-9]{6}Z(\.r[0-9]+)?\.tar\.zst\.age\.sha256\$" >/dev/null
+	}
+
 	run() {
 		sh "$LIB_DIR/backup.sh" &
 		child=$!
@@ -45,6 +57,9 @@ schedule() {
 	heartbeat
 	log "scheduler started; daily backup at $when UTC"
 	if is_true "${BACKUP_RUN_ON_START:-false}"; then
+		run
+	elif is_true "${BACKUP_CATCH_UP:-true}" && missed_today; then
+		log "today's backup time has passed without a verified daily archive; running now"
 		run
 	fi
 	while :; do
@@ -70,6 +85,7 @@ case "$cmd" in
 schedule) schedule ;;
 backup) exec sh "$LIB_DIR/backup.sh" ;;
 restore) exec sh "$LIB_DIR/restore.sh" "$@" ;;
+pg-restore-all) exec sh "$LIB_DIR/pg-restore-all.sh" "$@" ;;
 list)
 	[ -n "${BACKUP_TARGET:-}" ] || die "BACKUP_TARGET is required"
 	exec rclone --log-level ERROR lsl "$(target_path "${1:-}")"
@@ -81,7 +97,8 @@ pg)
 	*) die "usage: pg <psql|pg_restore|pg_dump|pg_dumpall|pg_isready> [args]" ;;
 	esac
 	shift
-	load_file_var PGPASSWORD
+	load_file_var PGPASSWORD || die "PGPASSWORD_FILE is not readable"
+	export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-30}"
 	major=$(pg_server_major) || die "cannot read the PostgreSQL server version"
 	bin=$(pg_bin_for "$major") || die "no client for PostgreSQL $major"
 	exec "$bin/$tool" "$@"
