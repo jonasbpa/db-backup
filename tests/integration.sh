@@ -178,8 +178,8 @@ dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" "$IMAGE" backup
 ls_tier weekly | grep -Fx "itest-$week.r1.tar.zst.age.sha256" >/dev/null ||
 	fail "the unverified weekly key must be left alone and a repair key used"
 [ "$(verified itest monthly | wc -l)" = 1 ] || fail "expected 1 verified monthly archive"
-requests | grep -q "^GET /hc/$HC_TOKEN/start?rid=" || fail "no start ping"
-requests | grep -q "^POST /hc/$HC_TOKEN?rid=[^ ]* ok name=itest .*databases=6 " || fail "no success ping with 6 databases"
+requests | grep "^GET /hc/$HC_TOKEN/start?rid=" >/dev/null || fail "no start ping"
+requests | grep "^POST /hc/$HC_TOKEN?rid=[^ ]* ok name=itest .*databases=6 " >/dev/null || fail "no success ping with 6 databases"
 
 step "second backup keeps the verified weekly and monthly copies"
 sleep 1
@@ -271,24 +271,24 @@ step "failure: fixed stage categories in the fail ping and the alert"
 if dbb -e BACKUP_NAME=itest "${common[@]}" -e BACKUP_TARGET=m:missing-bucket/itest "$IMAGE" backup; then
 	fail "backup to a missing bucket must fail"
 fi
-requests | grep -q "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=upload attempts=1" || fail "no fail ping with the stage"
-requests | grep -q "^POST /alert/$HC_TOKEN {\"event\":\"backup_failed\",\"name\":\"itest\",\"stage\":\"upload\"" ||
+requests | grep "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=upload attempts=1" >/dev/null || fail "no fail ping with the stage"
+requests | grep "^POST /alert/$HC_TOKEN {\"event\":\"backup_failed\",\"name\":\"itest\",\"stage\":\"upload\"" >/dev/null ||
 	fail "no alert JSON"
 
 step "guardrails: archive size, bucket budget, warnings"
 if dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e BACKUP_MAX_BYTES=1000 "$IMAGE" backup; then
 	fail "an archive above BACKUP_MAX_BYTES must fail"
 fi
-requests | grep -q "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=size " || fail "no size fail ping"
+requests | grep "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=size " >/dev/null || fail "no size fail ping"
 if dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e BACKUP_BUCKET_MAX_BYTES=1000 "$IMAGE" backup; then
 	fail "a bucket above BACKUP_BUCKET_MAX_BYTES must fail"
 fi
-requests | grep -q "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=budget " || fail "no budget fail ping"
+requests | grep "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=budget " >/dev/null || fail "no budget fail ping"
 dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e BACKUP_WARN_BYTES=1000 -e BACKUP_BUCKET_WARN_BYTES=1000 \
 	"$IMAGE" backup
-requests | grep -q "^POST /alert/$HC_TOKEN {\"event\":\"backup_warning\",\"name\":\"itest\",\"stage\":\"size\"" ||
+requests | grep "^POST /alert/$HC_TOKEN {\"event\":\"backup_warning\",\"name\":\"itest\",\"stage\":\"size\"" >/dev/null ||
 	fail "no size warning"
-requests | grep -q "^POST /alert/$HC_TOKEN {\"event\":\"backup_warning\",\"name\":\"itest\",\"stage\":\"budget\"" ||
+requests | grep "^POST /alert/$HC_TOKEN {\"event\":\"backup_warning\",\"name\":\"itest\",\"stage\":\"budget\"" >/dev/null ||
 	fail "no budget warning"
 
 step "attempt timeout stops a hung run"
@@ -300,7 +300,7 @@ if dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e PG_LOCK_TIMEOUT=1
 	fail "a hung attempt must fail"
 fi
 [ $(($(date +%s) - start)) -lt 40 ] || fail "the timeout did not stop the attempt"
-requests | grep -q "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=timeout " || fail "no timeout fail ping"
+requests | grep "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=timeout " >/dev/null || fail "no timeout fail ping"
 docker exec "$id-pg" psql -q -U app -d app -c \
 	"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(60)%' AND pid <> pg_backend_pid()" >/dev/null
 
@@ -308,7 +308,7 @@ step "configuration errors are reported"
 if dbb -e BACKUP_NAME=itest -e "HC_PING_URL=http://hc:8080/hc/$HC_TOKEN" "$IMAGE" backup; then
 	fail "missing BACKUP_TARGET must fail"
 fi
-requests | grep -q "^POST /hc/$HC_TOKEN/fail stage=config" || fail "no config fail ping"
+requests | grep "^POST /hc/$HC_TOKEN/fail stage=config" >/dev/null || fail "no config fail ping"
 before=$(requests | grep -c "/fail stage=config" || true)
 if dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e PGPASSWORD= -e PGPASSWORD_FILE=/nonexistent "$IMAGE" backup; then
 	fail "an unreadable PGPASSWORD_FILE must fail"
@@ -317,19 +317,19 @@ fi
 if out=$(dbb_disk -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" "$IMAGE" backup); then
 	fail "staging outside a tmpfs must be refused"
 fi
-printf '%s' "$out" | grep -q 'is not on a tmpfs' || fail "no tmpfs error"
+printf '%s' "$out" | grep 'is not on a tmpfs' >/dev/null || fail "no tmpfs error"
 
 step "scheduler: catch-up after the slot, healthy, lock, stops on SIGTERM"
 sched=(-d --network "$net" --tmpfs /tmp:mode=1777 "${s3env[@]}" -e BACKUP_NAME=itest "${common[@]}"
 	-e BACKUP_TARGET=m:backups -e BACKUP_PREFIX=sched -e BACKUP_SCHEDULE=00:00)
 docker run --name "$id-sched" "${sched[@]}" "$IMAGE" >/dev/null
 for _ in $(seq 90); do
-	docker logs "$id-sched" 2>&1 | grep -q 'next backup at' && break
+	docker logs "$id-sched" 2>&1 | grep 'next backup at' >/dev/null && break
 	sleep 1
 done
 docker logs "$id-sched" >>"$logs" 2>&1
-docker logs "$id-sched" 2>&1 | grep -q 'running now' || fail "missed slot not caught up"
-docker logs "$id-sched" 2>&1 | grep -q 'backup itest succeeded' || fail "catch-up backup did not succeed"
+docker logs "$id-sched" 2>&1 | grep 'running now' >/dev/null || fail "missed slot not caught up"
+docker logs "$id-sched" 2>&1 | grep 'backup itest succeeded' >/dev/null || fail "catch-up backup did not succeed"
 docker exec "$id-sched" db-backup healthcheck || fail "healthcheck should pass"
 # A manual run in the same container while another holds the lock is refused.
 docker exec -d "$id-sched" sh -c 'exec 9>/tmp/db-backup/state/lock; flock 9; sleep 20'
@@ -343,11 +343,11 @@ docker stop -t 20 "$id-sched" >/dev/null
 # Restarted later the same day: today's verified archive exists, so nothing runs.
 docker run --name "$id-sched2" "${sched[@]}" "$IMAGE" >/dev/null
 for _ in $(seq 30); do
-	docker logs "$id-sched2" 2>&1 | grep -q 'next backup at' && break
+	docker logs "$id-sched2" 2>&1 | grep 'next backup at' >/dev/null && break
 	sleep 1
 done
 docker logs "$id-sched2" >>"$logs" 2>&1
-! docker logs "$id-sched2" 2>&1 | grep -q 'running now' || fail "catch-up ran although today's backup exists"
+! docker logs "$id-sched2" 2>&1 | grep 'running now' >/dev/null || fail "catch-up ran although today's backup exists"
 docker rm -f "$id-sched2" >/dev/null
 
 step "no secret in any log"
