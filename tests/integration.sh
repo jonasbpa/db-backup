@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# End-to-end test against throwaway containers: PostgreSQL 16, MinIO (source bucket and backup
-# target) and a small HTTP receiver standing in for Healthchecks.io and the alert webhook.
+# End-to-end test against throwaway containers: PostgreSQL 16 (source, and a fresh cluster with a
+# different bootstrap role), MinIO (source buckets and backup target) and a small HTTP receiver
+# standing in for Healthchecks.io and the alert webhook.
 #
 #   IMAGE=db-backup:test tests/integration.sh
 #
-# Covers: backup to S3 and to a local directory, weekly/monthly period copies, prune, restore with a
-# run-time identity, pg_restore into a fresh server, file and object round trips, the scheduler and
-# its healthcheck, failure pings and alerts, and that no credential reaches the logs.
+# Covers: database names with spaces, quotes and "=", verified publication (markers, repair keys,
+# unverified objects ignored), prune isolation between backup names, S3 source path collisions,
+# restore through staging (bad archive and non-empty destination leave the destination alone),
+# globals/roles/extension/RLS restore on a different bootstrap role, local targets, size and
+# bucket guardrails, attempt timeout, tmpfs requirement, unreadable _FILE secrets, the scheduler's
+# catch-up, healthcheck, lock and SIGTERM, failure pings and alerts, and that no credential
+# reaches the logs.
 set -Eeuo pipefail
 
 IMAGE=${IMAGE:-db-backup:test}
@@ -23,7 +28,7 @@ MINIO_SECRET=minio-secret-$RANDOM$RANDOM
 HC_TOKEN=hc-token-$RANDOM$RANDOM
 
 cleanup() {
-	docker rm -f "$id-pg" "$id-pg2" "$id-minio" "$id-hc" "$id-sched" >/dev/null 2>&1 || true
+	docker rm -f "$id-pg" "$id-pg2" "$id-minio" "$id-hc" "$id-sched" "$id-sched2" >/dev/null 2>&1 || true
 	docker network rm "$net" >/dev/null 2>&1 || true
 	rm -rf "$tmp" 2>/dev/null || { docker run --rm --user 0 -v "$tmp:/t" --entrypoint sh "$IMAGE" -c 'rm -rf /t/*' && rm -rf "$tmp"; } || true
 }
@@ -43,19 +48,25 @@ s3env=(
 	-e "RCLONE_CONFIG_M_SECRET_ACCESS_KEY=$MINIO_SECRET"
 )
 
-# Runs the image on the test network; stdout and stderr also go to the log checked for secrets.
+# Runs the image on the test network with /tmp on a tmpfs, as required for staging; stdout and
+# stderr also go to the log checked for secrets. dbb_disk runs without the tmpfs.
 dbb() {
+	docker run --rm --network "$net" --tmpfs /tmp:mode=1777 "${s3env[@]}" "$@" 2>&1 | tee -a "$logs"
+	return "${PIPESTATUS[0]}"
+}
+dbb_disk() {
 	docker run --rm --network "$net" "${s3env[@]}" "$@" 2>&1 | tee -a "$logs"
 	return "${PIPESTATUS[0]}"
 }
 
-step "start PostgreSQL 16, MinIO and the ping receiver"
+step "start PostgreSQL 16 (two clusters), MinIO and the ping receiver"
 for image in "$PG_IMAGE" "$MINIO_IMAGE" "$RECEIVER_IMAGE"; do docker pull -q "$image" >/dev/null; done
 docker network create "$net" >/dev/null
 docker run -d --name "$id-pg" --network "$net" --network-alias pg \
 	-e POSTGRES_USER=app -e "POSTGRES_PASSWORD=$PG_PASSWORD" -e POSTGRES_DB=app "$PG_IMAGE" >/dev/null
+# The restore target has a different bootstrap role than the source.
 docker run -d --name "$id-pg2" --network "$net" --network-alias pg2 \
-	-e POSTGRES_USER=app -e "POSTGRES_PASSWORD=$PG_PASSWORD" -e POSTGRES_DB=postgres "$PG_IMAGE" >/dev/null
+	-e POSTGRES_USER=postgres -e "POSTGRES_PASSWORD=$PG_PASSWORD" "$PG_IMAGE" >/dev/null
 docker run -d --name "$id-minio" --network "$net" --network-alias minio \
 	-e MINIO_ROOT_USER=itest -e "MINIO_ROOT_PASSWORD=$MINIO_SECRET" "$MINIO_IMAGE" server /data >/dev/null
 # Records each request as "<method> <path> <body>" and answers 200.
@@ -80,35 +91,50 @@ open("/tmp/requests", "a").close()
 http.server.ThreadingHTTPServer(("", 8080), H).serve_forever()
 ' >/dev/null
 
-for c in pg pg2; do
+for c in pg:app pg2:postgres; do
 	for _ in $(seq 60); do
-		docker exec "$id-$c" pg_isready -U app -h 127.0.0.1 >/dev/null 2>&1 && break
+		docker exec "$id-${c%%:*}" pg_isready -U "${c#*:}" -h 127.0.0.1 >/dev/null 2>&1 && break
 		sleep 1
 	done
+	docker exec "$id-${c%%:*}" pg_isready -U "${c#*:}" -h 127.0.0.1 >/dev/null || fail "$c did not start"
 done
-docker exec "$id-pg" pg_isready -U app -h 127.0.0.1 >/dev/null || fail "postgres did not start"
-docker exec "$id-pg2" pg_isready -U app -h 127.0.0.1 >/dev/null || fail "postgres 2 did not start"
 
-step "seed data"
+step "seed data: odd database names, roles, extension, row-level security"
 docker exec -i "$id-pg" psql -v ON_ERROR_STOP=1 -q -U app -d app <<'SQL'
 CREATE TABLE items (id serial PRIMARY KEY, name text NOT NULL);
 INSERT INTO items (name) SELECT 'item ' || g FROM generate_series(1, 1234) g;
+CREATE ROLE reviewer NOLOGIN;
+CREATE ROLE bob LOGIN;
+GRANT reviewer TO bob;
+CREATE EXTENSION citext;
+CREATE TABLE notes (id int, owner citext);
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own ON notes FOR SELECT TO reviewer USING (owner = 'BOB');
+GRANT SELECT ON notes TO reviewer;
+INSERT INTO notes VALUES (1, 'bob'), (2, 'eve');
 CREATE DATABASE second;
+CREATE DATABASE "foo bar";
+CREATE DATABASE "it's";
+CREATE DATABASE "a=b";
 SQL
 docker exec "$id-pg" psql -q -U app -d second -c "CREATE TABLE t (v int); INSERT INTO t VALUES (42);"
+docker exec "$id-pg" psql -q -U app -d "foo bar" -c "CREATE TABLE spaced (v int); INSERT INTO spaced VALUES (7);"
 
-mkdir -p "$tmp/data/sub" "$tmp/local" "$tmp/restore" "$tmp/restore2" "$tmp/age"
+mkdir -p "$tmp/data/sub" "$tmp/local" "$tmp/restore" "$tmp/restore2" "$tmp/restore3" "$tmp/age"
 echo "hello file" >"$tmp/data/sub/file.txt"
 head -c 200000 /dev/urandom >"$tmp/data/blob.bin"
 chmod -R a+rX "$tmp/data"
-chmod 777 "$tmp/local" "$tmp/restore" "$tmp/restore2"
+chmod 777 "$tmp/local" "$tmp/restore" "$tmp/restore2" "$tmp/restore3"
+echo keep >"$tmp/restore3/existing.txt"
 
 for _ in $(seq 60); do
 	dbb "$IMAGE" rclone --log-level ERROR mkdir m:source >/dev/null 2>&1 && break
 	sleep 1
 done
 dbb "$IMAGE" rclone --log-level ERROR mkdir m:backups
-dbb "$IMAGE" sh -c 'mkdir -p /tmp/o/img && head -c 50000 /dev/urandom >/tmp/o/img/a.png && echo note >/tmp/o/readme.txt &&
+# Two source paths that a naive "replace / and : with _" would map to the same folder.
+dbb "$IMAGE" sh -c 'mkdir -p /tmp/o/img /tmp/o/a_b /tmp/o/a/b && head -c 50000 /dev/urandom >/tmp/o/img/a.png &&
+	echo note >/tmp/o/readme.txt && echo one >/tmp/o/a_b/x.txt && echo two >/tmp/o/a/b/y.txt &&
 	rclone --log-level ERROR copy /tmp/o m:source'
 
 step "generate age identities (test only; real identities stay offline)"
@@ -123,106 +149,206 @@ recipient2=$(docker run --rm -i "$IMAGE" age-keygen -y <"$tmp/age/identity-x2551
 [[ "$recipient2" == age1* && "$recipient2" != age1pq1* ]] || fail "expected an X25519 recipient"
 
 common=(
-	-e BACKUP_NAME=itest
 	-e "AGE_RECIPIENTS=$recipient"
 	-e PGHOST=pg -e PGUSER=app -e "PGPASSWORD=$PG_PASSWORD"
 	-e BACKUP_PATHS=/data
-	-e BACKUP_S3_SOURCES=m:source
+	-e "BACKUP_S3_SOURCES=m:source m:source/a_b m:source/a/b"
 	-e BACKUP_ATTEMPTS=1
 	-e "HC_PING_URL=http://hc:8080/hc/$HC_TOKEN"
 	-e "ALERT_WEBHOOK_URL=http://hc:8080/alert/$HC_TOKEN"
 	-v "$tmp/data:/data:ro"
 )
+s3target=(-e BACKUP_TARGET=m:backups -e BACKUP_PREFIX=itest)
 requests() { docker exec "$id-hc" cat /tmp/requests; }
-count() { dbb "$IMAGE" rclone --log-level ERROR lsf --files-only "$1" | grep -c . || true; }
+ls_tier() { dbb "$IMAGE" rclone --log-level ERROR lsf --files-only "m:backups/itest/$1/" || true; }
+# Archives of one name in one tier (markers excluded).
+period() { case "$1" in daily) echo '[0-9]{8}T[0-9]{6}Z' ;; weekly) echo '[0-9]{4}-W[0-9]{2}' ;; monthly) echo '[0-9]{4}-[0-9]{2}' ;; esac; }
+archives() { ls_tier "$2" | { grep -E "^$1-$(period "$2")(\.r[0-9]+)?\.tar\.zst\.age$" || true; }; }
+verified() { ls_tier "$2" | { grep -E "^$1-$(period "$2")(\.r[0-9]+)?\.tar\.zst\.age\.sha256$" || true; }; }
+week=$(date -u +%G-W%V)
+
+step "unverified objects already in the target"
+# A corrupt weekly copy without a marker, and a newer-looking daily file without a marker.
+printf 'garbage' | dbb -i "$IMAGE" rclone --log-level ERROR rcat "m:backups/itest/weekly/itest-$week.tar.zst.age"
+printf 'garbage' | dbb -i "$IMAGE" rclone --log-level ERROR rcat "m:backups/itest/daily/itest-29991231T000000Z.tar.zst.age"
 
 step "backup to S3 (MinIO)"
-dbb "${common[@]}" -e BACKUP_TARGET=m:backups -e BACKUP_PREFIX=itest "$IMAGE" backup
-[ "$(count m:backups/itest/daily/)" = 1 ] || fail "expected 1 daily archive"
-[ "$(count m:backups/itest/weekly/)" = 1 ] || fail "expected 1 weekly archive"
-[ "$(count m:backups/itest/monthly/)" = 1 ] || fail "expected 1 monthly archive"
+dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" "$IMAGE" backup
+[ "$(verified itest daily | wc -l)" = 1 ] || fail "expected 1 verified daily archive"
+ls_tier weekly | grep -Fx "itest-$week.r1.tar.zst.age.sha256" >/dev/null ||
+	fail "the unverified weekly key must be left alone and a repair key used"
+[ "$(verified itest monthly | wc -l)" = 1 ] || fail "expected 1 verified monthly archive"
 requests | grep -q "^GET /hc/$HC_TOKEN/start?rid=" || fail "no start ping"
-requests | grep -q "^POST /hc/$HC_TOKEN?rid=[^ ]* ok name=itest" || fail "no success ping"
+requests | grep -q "^POST /hc/$HC_TOKEN?rid=[^ ]* ok name=itest .*databases=6 " || fail "no success ping with 6 databases"
 
-step "second backup: new daily, weekly and monthly kept, then prune to one daily"
+step "second backup keeps the verified weekly and monthly copies"
 sleep 1
-dbb "${common[@]}" -e BACKUP_TARGET=m:backups -e BACKUP_PREFIX=itest "$IMAGE" backup
-[ "$(count m:backups/itest/daily/)" = 2 ] || fail "expected 2 daily archives"
-[ "$(count m:backups/itest/weekly/)" = 1 ] || fail "weekly copy should be kept, not duplicated"
+dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" "$IMAGE" backup
+[ "$(verified itest daily | wc -l)" = 2 ] || fail "expected 2 verified daily archives"
+[ "$(verified itest weekly | wc -l)" = 1 ] || fail "weekly copy should be kept, not duplicated"
+[ "$(verified itest monthly | wc -l)" = 1 ] || fail "monthly copy should be kept, not duplicated"
+
+step "prune never touches another backup name or unverified files"
+dbb -e BACKUP_NAME=itest-W "${common[@]}" "${s3target[@]}" -e PG_DATABASES=second -e BACKUP_PATHS= \
+	-e BACKUP_S3_SOURCES= "$IMAGE" backup
 sleep 1
-dbb "${common[@]}" -e BACKUP_TARGET=m:backups -e BACKUP_PREFIX=itest -e BACKUP_PRUNE=true -e KEEP_DAILY=1 "$IMAGE" backup
-[ "$(count m:backups/itest/daily/)" = 1 ] || fail "prune should leave 1 daily archive"
+dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e BACKUP_PRUNE=true -e KEEP_DAILY=1 "$IMAGE" backup
+[ "$(verified itest daily | wc -l)" = 1 ] || fail "prune should leave 1 verified itest daily archive"
+[ "$(archives itest-W daily | wc -l)" = 1 ] || fail "prune deleted another backup name"
+ls_tier daily | grep -Fx itest-29991231T000000Z.tar.zst.age >/dev/null || fail "prune deleted an unverified file"
 
 step "plaintext never reaches the target"
-dbb "$IMAGE" rclone --log-level ERROR cat --head 64 m:backups/itest/daily/ | grep 'age-encryption.org/v1' >/dev/null ||
-	fail "archive is not an age file"
+newest=$(verified itest daily | sort | tail -n 1)
+dbb "$IMAGE" rclone --log-level ERROR cat --head 64 "m:backups/itest/daily/${newest%.sha256}" |
+	grep 'age-encryption.org/v1' >/dev/null || fail "archive is not an age file"
 
-step "restore latest from S3 with the post-quantum identity"
+step "restore latest picks the newest verified archive (post-quantum identity)"
 # As the host user, so the restored files (modes 600/700) are readable by this script.
 me=(--user "$(id -u):$(id -g)")
-dbb "${me[@]}" -e BACKUP_NAME=itest -e BACKUP_TARGET=m:backups -e BACKUP_PREFIX=itest \
+dbb "${me[@]}" -e BACKUP_NAME=itest "${s3target[@]}" \
 	-v "$tmp/age/identity:/run/secrets/age-identity:ro" -v "$tmp/restore:/restore" "$IMAGE" restore latest
-[ -f "$tmp/restore/postgres/app.dump" ] || fail "app dump missing"
-[ -f "$tmp/restore/postgres/second.dump" ] || fail "second dump missing"
-[ -f "$tmp/restore/postgres/globals.sql" ] || fail "globals missing"
-grep -q "postgres_server_major: 16" "$tmp/restore/MANIFEST" || fail "manifest lacks the server version"
+# "foo bar", "it's" and "a=b" are stored under their hex names.
+for f in app.dump second.dump postgres.dump globals.sql DATABASES '%666f6f20626172.dump' '%69742773.dump' \
+	'%613d62.dump'; do
+	[ -f "$tmp/restore/postgres/$f" ] || fail "postgres/$f missing"
+done
+[ "$(grep -c . "$tmp/restore/postgres/DATABASES")" = 6 ] || fail "expected 6 databases in the inventory"
 grep -q "pg_dump_version: 16" "$tmp/restore/MANIFEST" || fail "pg_dump 16 should dump a 16 server"
 cmp "$tmp/data/sub/file.txt" "$tmp/restore/files/data/sub/file.txt" || fail "file differs"
 cmp "$tmp/data/blob.bin" "$tmp/restore/files/data/blob.bin" || fail "blob differs"
-[ -f "$tmp/restore/s3/m_source/img/a.png" ] || fail "object missing"
-[ -s "$tmp/restore/s3/m_source.lsjson" ] || fail "object listing missing"
+[ -f "$tmp/restore/s3/m%3Asource/img/a.png" ] || fail "object missing"
+[ "$(cat "$tmp/restore/s3/m%3Asource%2Fa_b/x.txt")" = one ] || fail "a_b source missing"
+[ "$(cat "$tmp/restore/s3/m%3Asource%2Fa%2Fb/y.txt")" = two ] || fail "a/b source missing"
+[ ! -e "$tmp/restore/s3/m%3Asource%2Fa_b/y.txt" ] || fail "S3 sources were merged"
+[ -s "$tmp/restore/s3/m%3Asource%2Fa_b.lsjson" ] || fail "object listing missing"
+[ ! -e "$tmp/restore/.db-backup-restore.partial" ] || fail "partial directory left behind"
 
-step "restore without an identity fails"
-if dbb "${me[@]}" -e BACKUP_TARGET=m:backups -e BACKUP_PREFIX=itest -v "$tmp/restore2:/restore" "$IMAGE" restore latest; then
+step "a bad archive or a non-empty destination leaves the destination alone"
+if dbb "${me[@]}" "${s3target[@]}" -v "$tmp/age/identity:/run/secrets/age-identity:ro" -v "$tmp/restore2:/restore" \
+	"$IMAGE" restore daily/itest-29991231T000000Z.tar.zst.age; then
+	fail "an archive that does not decrypt must fail"
+fi
+[ -z "$(ls -A "$tmp/restore2")" ] || fail "a failed restore wrote into the destination"
+if dbb "${me[@]}" -e BACKUP_NAME=itest "${s3target[@]}" -v "$tmp/age/identity:/run/secrets/age-identity:ro" \
+	-v "$tmp/restore3:/restore" "$IMAGE" restore latest; then
+	fail "a non-empty destination must be refused"
+fi
+[ "$(ls -A "$tmp/restore3")" = existing.txt ] && [ "$(cat "$tmp/restore3/existing.txt")" = keep ] ||
+	fail "the non-empty destination was changed"
+if dbb "${me[@]}" -e BACKUP_NAME=itest "${s3target[@]}" -v "$tmp/restore2:/restore" "$IMAGE" restore latest; then
 	fail "restore must require an identity"
 fi
 
-step "load the dumps into a fresh PostgreSQL 16"
-pg2=("${me[@]}" -e PGHOST=pg2 -e PGUSER=app -e "PGPASSWORD=$PG_PASSWORD" -e PGDATABASE=postgres -v "$tmp/restore:/restore:ro")
-dbb "${pg2[@]}" "$IMAGE" pg pg_restore --create --exit-on-error -d postgres /restore/postgres/app.dump
-dbb "${pg2[@]}" "$IMAGE" pg pg_restore --create --exit-on-error -d postgres /restore/postgres/second.dump
-n=$(dbb "${pg2[@]}" "$IMAGE" pg psql -X -A -t -d app -c 'SELECT count(*) FROM items' | tr -d '[:space:]')
-[ "$n" = 1234 ] || fail "expected 1234 rows, got $n"
-v=$(dbb "${pg2[@]}" "$IMAGE" pg psql -X -A -t -d second -c 'SELECT v FROM t' | tr -d '[:space:]')
-[ "$v" = 42 ] || fail "expected 42, got $v"
+step "pg-restore-all into a fresh cluster with a different bootstrap role"
+pg2=("${me[@]}" -e PGHOST=pg2 -e PGUSER=postgres -e "PGPASSWORD=$PG_PASSWORD" -v "$tmp/restore:/restore:ro")
+dbb "${pg2[@]}" "$IMAGE" pg-restore-all /restore
+q() { dbb "${pg2[@]}" "$IMAGE" pg psql -X -A -t -v ON_ERROR_STOP=1 -d "$1" -c "$2" | tr -d '[:space:]'; }
+[ "$(q app 'SELECT count(*) FROM items')" = 1234 ] || fail "items rows"
+[ "$(q second 'SELECT v FROM t')" = 42 ] || fail "second rows"
+[ "$(q 'foo bar' 'SELECT v FROM spaced')" = 7 ] || fail "database with a space"
+[ "$(q postgres "SELECT count(*) FROM pg_database WHERE datname IN ('it''s', 'a=b')")" = 2 ] || fail "odd names"
+[ "$(q app "SELECT pg_has_role('bob', 'reviewer', 'MEMBER')")" = t ] || fail "role membership"
+[ "$(q app "SELECT count(*) FROM pg_extension WHERE extname = 'citext'")" = 1 ] || fail "extension"
+[ "$(q app "SELECT tableowner FROM pg_tables WHERE tablename = 'items'")" = app ] || fail "table owner"
+# Read as bob (role set at connection start): the policy shows only bob's row.
+rls=$(dbb "${pg2[@]}" -e PGOPTIONS=-crole=bob "$IMAGE" pg psql -X -A -t -d app -c 'SELECT count(*) FROM notes' | tr -d '[:space:]')
+[ "$rls" = 1 ] || fail "row-level security: $rls"
+if dbb "${pg2[@]}" "$IMAGE" pg-restore-all /restore; then
+	fail "pg-restore-all must refuse a cluster that already has databases"
+fi
 
 step "backup to a local directory and restore from it with the X25519 identity"
-dbb "${common[@]}" -e "AGE_RECIPIENTS=$recipient2" -e BACKUP_TARGET=/backups -v "$tmp/local:/backups" "$IMAGE" backup
-f=$(dbb -v "$tmp/local:/backups:ro" "$IMAGE" ls /backups/daily)
+dbb -e BACKUP_NAME=itest "${common[@]}" -e "AGE_RECIPIENTS=$recipient2" -e BACKUP_TARGET=/backups \
+	-v "$tmp/local:/backups" "$IMAGE" backup
+f=$(dbb -v "$tmp/local:/backups:ro" "$IMAGE" ls /backups/daily | grep -v sha256)
 # The archive directory belongs to the image user, so this restore runs as that user too.
 dbb -v "$tmp/local:/backups:ro" -v "$tmp/age/identity-x25519:/run/secrets/age-identity:ro" -v "$tmp/restore2:/restore" \
 	"$IMAGE" restore "/backups/daily/$f"
 dbb -v "$tmp/data:/data:ro" -v "$tmp/restore2:/restore:ro" "$IMAGE" cmp /data/blob.bin /restore/files/data/blob.bin ||
 	fail "local restore differs"
 
-step "failure: pings fail and posts the alert"
-if dbb "${common[@]}" -e BACKUP_TARGET=m:missing-bucket/itest "$IMAGE" backup; then
+step "failure: fixed stage categories in the fail ping and the alert"
+if dbb -e BACKUP_NAME=itest "${common[@]}" -e BACKUP_TARGET=m:missing-bucket/itest "$IMAGE" backup; then
 	fail "backup to a missing bucket must fail"
 fi
-requests | grep -q "^GET /hc/$HC_TOKEN/start?rid=" || fail "no start ping"
-requests | grep -q "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=upload:daily attempts=1" || fail "no fail ping with the stage"
-requests | grep -q "^POST /alert/$HC_TOKEN {\"event\":\"backup_failed\",\"name\":\"itest\",\"stage\":\"upload:daily\"" ||
+requests | grep -q "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=upload attempts=1" || fail "no fail ping with the stage"
+requests | grep -q "^POST /alert/$HC_TOKEN {\"event\":\"backup_failed\",\"name\":\"itest\",\"stage\":\"upload\"" ||
 	fail "no alert JSON"
 
-step "invalid configuration is reported"
+step "guardrails: archive size, bucket budget, warnings"
+if dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e BACKUP_MAX_BYTES=1000 "$IMAGE" backup; then
+	fail "an archive above BACKUP_MAX_BYTES must fail"
+fi
+requests | grep -q "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=size " || fail "no size fail ping"
+if dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e BACKUP_BUCKET_MAX_BYTES=1000 "$IMAGE" backup; then
+	fail "a bucket above BACKUP_BUCKET_MAX_BYTES must fail"
+fi
+requests | grep -q "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=budget " || fail "no budget fail ping"
+dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e BACKUP_WARN_BYTES=1000 -e BACKUP_BUCKET_WARN_BYTES=1000 \
+	"$IMAGE" backup
+requests | grep -q "^POST /alert/$HC_TOKEN {\"event\":\"backup_warning\",\"name\":\"itest\",\"stage\":\"size\"" ||
+	fail "no size warning"
+requests | grep -q "^POST /alert/$HC_TOKEN {\"event\":\"backup_warning\",\"name\":\"itest\",\"stage\":\"budget\"" ||
+	fail "no budget warning"
+
+step "attempt timeout stops a hung run"
+docker exec -d "$id-pg" psql -U app -d app -c "BEGIN; LOCK TABLE items IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(60);"
+sleep 2
+start=$(date +%s)
+if dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e PG_LOCK_TIMEOUT=120s -e BACKUP_ATTEMPT_TIMEOUT=5 \
+	"$IMAGE" backup; then
+	fail "a hung attempt must fail"
+fi
+[ $(($(date +%s) - start)) -lt 40 ] || fail "the timeout did not stop the attempt"
+requests | grep -q "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=timeout " || fail "no timeout fail ping"
+docker exec "$id-pg" psql -q -U app -d app -c \
+	"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(60)%' AND pid <> pg_backend_pid()" >/dev/null
+
+step "configuration errors are reported"
 if dbb -e BACKUP_NAME=itest -e "HC_PING_URL=http://hc:8080/hc/$HC_TOKEN" "$IMAGE" backup; then
 	fail "missing BACKUP_TARGET must fail"
 fi
 requests | grep -q "^POST /hc/$HC_TOKEN/fail stage=config" || fail "no config fail ping"
+before=$(requests | grep -c "/fail stage=config" || true)
+if dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e PGPASSWORD= -e PGPASSWORD_FILE=/nonexistent "$IMAGE" backup; then
+	fail "an unreadable PGPASSWORD_FILE must fail"
+fi
+[ "$(requests | grep -c "/fail stage=config")" -gt "$before" ] || fail "unreadable _FILE not reported"
+if out=$(dbb_disk -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" "$IMAGE" backup); then
+	fail "staging outside a tmpfs must be refused"
+fi
+printf '%s' "$out" | grep -q 'is not on a tmpfs' || fail "no tmpfs error"
 
-step "scheduler: run on start, healthy, stops on SIGTERM"
-docker run -d --name "$id-sched" --network "$net" "${s3env[@]}" "${common[@]}" \
-	-e BACKUP_TARGET=m:backups/sched -e BACKUP_RUN_ON_START=true -e BACKUP_SCHEDULE=23:59 "$IMAGE" >/dev/null
+step "scheduler: catch-up after the slot, healthy, lock, stops on SIGTERM"
+sched=(-d --network "$net" --tmpfs /tmp:mode=1777 "${s3env[@]}" -e BACKUP_NAME=itest "${common[@]}"
+	-e BACKUP_TARGET=m:backups -e BACKUP_PREFIX=sched -e BACKUP_SCHEDULE=00:00)
+docker run --name "$id-sched" "${sched[@]}" "$IMAGE" >/dev/null
 for _ in $(seq 90); do
 	docker logs "$id-sched" 2>&1 | grep -q 'next backup at' && break
 	sleep 1
 done
 docker logs "$id-sched" >>"$logs" 2>&1
-docker logs "$id-sched" 2>&1 | grep -q 'backup itest succeeded' || fail "scheduled backup did not succeed"
+docker logs "$id-sched" 2>&1 | grep -q 'running now' || fail "missed slot not caught up"
+docker logs "$id-sched" 2>&1 | grep -q 'backup itest succeeded' || fail "catch-up backup did not succeed"
 docker exec "$id-sched" db-backup healthcheck || fail "healthcheck should pass"
+# A manual run in the same container while another holds the lock is refused.
+docker exec -d "$id-sched" sh -c 'exec 9>/tmp/db-backup/state/lock; flock 9; sleep 20'
+sleep 1
+rc=0
+docker exec "$id-sched" db-backup backup >>"$logs" 2>&1 || rc=$?
+[ "$rc" = 3 ] || fail "a second backup must be refused while the lock is held (exit $rc)"
 start=$(date +%s)
 docker stop -t 20 "$id-sched" >/dev/null
 [ $(($(date +%s) - start)) -lt 15 ] || fail "scheduler ignored SIGTERM"
+# Restarted later the same day: today's verified archive exists, so nothing runs.
+docker run --name "$id-sched2" "${sched[@]}" "$IMAGE" >/dev/null
+for _ in $(seq 30); do
+	docker logs "$id-sched2" 2>&1 | grep -q 'next backup at' && break
+	sleep 1
+done
+docker logs "$id-sched2" >>"$logs" 2>&1
+! docker logs "$id-sched2" 2>&1 | grep -q 'running now' || fail "catch-up ran although today's backup exists"
+docker rm -f "$id-sched2" >/dev/null
 
 step "no secret in any log"
 for s in "$PG_PASSWORD" "$MINIO_SECRET" "$HC_TOKEN" \
