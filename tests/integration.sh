@@ -355,6 +355,7 @@ docker rm -f "$id-sched2" >/dev/null
 step "ping and webhook URLs never appear in process arguments"
 # The receiver holds /slow/ requests for 3 s; meanwhile every process's argv is snapshotted to a file
 # (grepping live would put the token into grep's own argv) and searched afterwards.
+# shellcheck disable=SC2016 # the script expands inside the container
 argv_check=$(dbb -e "HC_PING_URL=http://hc:8080/slow/$HC_TOKEN" -e "ALERT_WEBHOOK_URL=http://hc:8080/slow/alert-$HC_TOKEN" \
 	-e BACKUP_NAME=itest "$IMAGE" sh -c '
 	. /usr/local/lib/db-backup/common.sh

@@ -27,7 +27,8 @@ jobs:
         run: >-
           docker run --rm -v "$PWD:/mnt:ro" -w /mnt
           koalaman/shellcheck@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
-          src/backup.sh src/capture.sh src/common.sh src/entrypoint.sh src/restore.sh tests/integration.sh
+          src/backup.sh src/capture.sh src/common.sh src/entrypoint.sh src/pg-restore-all.sh src/restore.sh
+          tests/integration.sh
 
       - name: hadolint
         run: >-
