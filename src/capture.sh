@@ -226,6 +226,11 @@ if [ "$warn" -gt 0 ] && [ "$bytes" -gt "$warn" ]; then
 fi
 if [ -n "${BACKUP_BUCKET_MAX_BYTES:-}${BACKUP_BUCKET_WARN_BYTES:-}" ]; then
 	stage budget
+	# A local target may not exist before its first archive; a bucket must exist, so any listing
+	# error there fails the run.
+	case "$BACKUP_TARGET" in
+	/*) mkdir -p "$BACKUP_TARGET" ;;
+	esac
 	# The whole BACKUP_TARGET (all prefixes), plus up to three new copies of this archive.
 	used=$(rclone_q size --json "${BACKUP_TARGET%/}" | sed -n 's/.*"bytes":\([0-9]*\).*/\1/p')
 	is_uint "$used" || die "cannot measure the bucket usage"

@@ -257,13 +257,13 @@ if dbb "${pg2[@]}" "$IMAGE" pg-restore-all /restore; then
 	fail "pg-restore-all must refuse a cluster that already has databases"
 fi
 
-step "backup to a local directory and restore from it with the X25519 identity"
-dbb -e BACKUP_NAME=itest "${common[@]}" -e "AGE_RECIPIENTS=$recipient2" -e BACKUP_TARGET=/backups \
-	-v "$tmp/local:/backups" "$IMAGE" backup
-f=$(dbb -v "$tmp/local:/backups:ro" "$IMAGE" ls /backups/daily | grep -v sha256)
+step "backup to a new local directory (with the budget check) and restore it with the X25519 identity"
+dbb -e BACKUP_NAME=itest "${common[@]}" -e "AGE_RECIPIENTS=$recipient2" -e BACKUP_TARGET=/backups/new \
+	-e BACKUP_BUCKET_MAX_BYTES=100000000 -v "$tmp/local:/backups" "$IMAGE" backup
+f=$(dbb -v "$tmp/local:/backups:ro" "$IMAGE" ls /backups/new/daily | grep -v sha256)
 # The archive directory belongs to the image user, so this restore runs as that user too.
 dbb -v "$tmp/local:/backups:ro" -v "$tmp/age/identity-x25519:/run/secrets/age-identity:ro" -v "$tmp/restore2:/restore" \
-	"$IMAGE" restore "/backups/daily/$f"
+	"$IMAGE" restore "/backups/new/daily/$f"
 dbb -v "$tmp/data:/data:ro" -v "$tmp/restore2:/restore:ro" "$IMAGE" cmp /data/blob.bin /restore/files/data/blob.bin ||
 	fail "local restore differs"
 
