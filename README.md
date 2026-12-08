@@ -4,19 +4,20 @@ A small container that makes encrypted, independently restorable backups of Post
 
 Each run:
 
-1. dumps every database with the `pg_dump` that matches the server (`-Fc`, PostgreSQL 16 and 18 clients included; a 17 server uses the 18 client), plus `pg_dumpall --globals-only --no-role-passwords`, and checks each dump with `pg_restore --list`;
-2. copies optional extra paths (`BACKUP_PATHS`) and optional S3 source buckets (`BACKUP_S3_SOURCES`, read-only credentials are enough), checking every object against its source;
-3. writes a `MANIFEST` and a `SHA256SUMS` over every file, compresses with zstd and encrypts with [age](https://age-encryption.org) to `AGE_RECIPIENTS` (public keys only; post-quantum `age1pq1...` recipients are supported);
-4. uploads with rclone to `daily/`, and to `weekly/` and `monthly/` once per ISO week and calendar month, then reads every uploaded copy back and compares its SHA-256;
-5. optionally prunes old archives, and pings [Healthchecks.io](https://healthchecks.io) (start, success, fail), posting a JSON alert to `ALERT_WEBHOOK_URL` on failure.
+1. dumps every database with the `pg_dump` that matches the server (`-Fc`, PostgreSQL 16 and 18 clients included; a 17 server uses the 18 client), plus `pg_dumpall --globals-only --no-role-passwords`, checks each dump with `pg_restore --list` and checks that every database in the inventory was dumped;
+2. copies optional extra paths (`BACKUP_PATHS`) and optional S3 source buckets (`BACKUP_S3_SOURCES`, read-only credentials are enough), comparing every object's contents with its source;
+3. writes a `MANIFEST` and a `SHA256SUMS` over every file, and streams the tree through zstd into [age](https://age-encryption.org), encrypting to `AGE_RECIPIENTS` (public keys only; post-quantum `age1pq1...` recipients are supported);
+4. checks the archive size and, optionally, the bucket budget;
+5. uploads with rclone to `daily/`, and to `weekly/` and `monthly/` unless a verified copy for the ISO week or calendar month already exists, reads every uploaded copy back and records a `<archive>.sha256` marker only when its SHA-256 matches;
+6. optionally prunes old verified archives, and pings [Healthchecks.io](https://healthchecks.io) (start, success, fail).
 
-Plaintext only exists in the container's staging directory during a run and is deleted when the run ends. Logs carry stage names, counts, sizes and checksums, never credentials or data.
+Plaintext only exists in the staging directory, which must be a tmpfs, during a run. Logs carry stage names, counts, sizes and checksums, never credentials or data.
 
 Restoring needs the age **identity** (private key), which is only given to the container at restore time. A host that makes backups cannot read them.
 
 ## Image
 
-`ghcr.io/jonasbpa/db-backup:<version>` for `linux/amd64` and `linux/arm64`. Releases follow [semantic versioning](https://semver.org); pin a version (`0.1.0`), not `latest`.
+`ghcr.io/jonasbpa/db-backup:<version>` for `linux/amd64` and `linux/arm64`. Releases follow [semantic versioning](https://semver.org). Pin the release's image digest (`ghcr.io/jonasbpa/db-backup:0.1.0@sha256:...`), not `latest`.
 
 The image runs as an unprivileged user (uid 10001). Mounted paths in `BACKUP_PATHS` must be readable by it, or run the container with `user: "0"`.
 
@@ -24,56 +25,69 @@ The image runs as an unprivileged user (uid 10001). Mounted paths in `BACKUP_PAT
 
 ```yaml
 services:
-  backup:
-    image: ghcr.io/jonasbpa/db-backup:0.1.0
-    restart: unless-stopped
-    init: true
-    env_file: backup.env          # secrets: mode 600, never committed
-    environment:
-      BACKUP_NAME: app
-      PGHOST: postgres
-      PGUSER: app
-    tmpfs:
-      - /tmp:size=1g,mode=1777    # plaintext staging stays in memory
-    depends_on:
-      postgres:
-        condition: service_healthy
+    backup:
+        image: ghcr.io/jonasbpa/db-backup:0.1.0@sha256:<digest>
+        restart: unless-stopped
+        init: true
+        env_file: backup.env # secrets: mode 600, never committed
+        environment:
+            BACKUP_NAME: app
+            PGHOST: postgres
+            PGUSER: app
+        read_only: true
+        tmpfs:
+            - /tmp:size=512m,mode=1777 # required: plaintext staging stays in memory
+        depends_on:
+            postgres:
+                condition: service_healthy
 ```
 
 ```sh
-docker compose run --rm backup backup      # one run now
-docker compose run --rm backup list daily  # what is stored
-docker compose logs backup                 # scheduler log
+docker compose exec backup db-backup backup   # one run now, in the scheduler's container (shares its lock)
+docker compose exec backup db-backup list daily
+docker compose logs backup                    # scheduler log
 ```
+
+Run manual backups with `exec` in the running container, not `docker compose run`: a one-off container has its own `/tmp` and therefore its own lock, so it could overlap the scheduled run. Containers that must not overlap can also share `BACKUP_LOCK_FILE` on a common volume.
+
+Size the tmpfs for the largest uncompressed capture (dumps, files and objects) and keep host swap off or encrypted, since tmpfs pages can be swapped out.
 
 ## Configuration
 
-Every secret also accepts a `<NAME>_FILE` variant pointing to a mounted file (`PGPASSWORD_FILE`, `AGE_RECIPIENTS_FILE`, `HC_PING_URL_FILE`, `ALERT_WEBHOOK_URL_FILE`).
+These secrets also accept a `<NAME>_FILE` variant pointing to a mounted file: `PGPASSWORD_FILE`, `AGE_RECIPIENTS_FILE`, `HC_PING_URL_FILE`, `ALERT_WEBHOOK_URL_FILE`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `BACKUP_NAME` | required | Archive name prefix: letters, digits, `-`, `_` (no `-` before a digit). |
-| `BACKUP_TARGET` | required | rclone destination: `remote:bucket` or a local directory such as `/backups`. |
+| `BACKUP_TARGET` | required | rclone destination: `remote:bucket` or a local directory such as `/backups`. With a shared bucket, point it at the bucket and use `BACKUP_PREFIX`, so the budget check sees the whole bucket. |
 | `BACKUP_PREFIX` | empty | Folder inside the target, for several services sharing one bucket (`<prefix>/daily/...`). |
 | `AGE_RECIPIENTS` | required | age public keys, separated by spaces, commas or new lines. age does not mix post-quantum and classic recipients in one file. |
 | `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` | libpq | Server to dump. Without `PGHOST` the PostgreSQL step is skipped. `PGDATABASE` (default `postgres`) is used for the version check, database list and globals. The role must be able to read every row (superuser, or `BYPASSRLS` with row-level security). |
-| `PG_DATABASES` | `auto` | `auto` = every database that accepts connections and is not a template; or a list; or `none`. |
+| `PGCONNECT_TIMEOUT` | `30` | Seconds to wait for the server. |
+| `PG_DATABASES` | `auto` | `auto` = every database that accepts connections and is not a template; or a comma-separated list (every name must exist); or `none`. Any database name is supported; names outside `[A-Za-z0-9_.-]` are stored as `%<hex>.dump`. |
 | `PG_GLOBALS` | `true` | Include roles, grants and tablespaces (`pg_dumpall --globals-only --no-role-passwords`). |
 | `PG_LOCK_TIMEOUT` | `5s` | `pg_dump --lock-wait-timeout`; a busy schema fails the attempt instead of blocking the app. |
 | `BACKUP_PATHS` | empty | Absolute paths (files or directories, mounted read-only) to include. Space-separated; paths with spaces are not supported. Copy only quiescent or crash-safe data. |
-| `BACKUP_S3_SOURCES` | empty | rclone `remote:bucket[/prefix]` sources to copy, e.g. `minio:app-uploads`. The object list with metadata is kept next to the copy (`s3/<source>.lsjson`). |
+| `BACKUP_S3_SOURCES` | empty | rclone `remote:bucket[/prefix]` sources to copy, e.g. `minio:app-uploads`. Each source is stored under its percent-encoded name (`s3/minio%3Aapp-uploads/`), with its object list and metadata in `s3/<name>.lsjson`. Objects are copied while the application runs, so they are not captured at the same instant as the databases. |
 | `RCLONE_CONFIG_<REMOTE>_*` | | rclone remotes defined through the [environment](https://rclone.org/docs/#config-file), see below. |
 | `BACKUP_SCHEDULE` | `05:35` | Daily run time, `HH:MM` UTC, for the default `schedule` command. |
-| `BACKUP_RUN_ON_START` | `false` | Also run once when the scheduler starts. |
-| `BACKUP_ATTEMPTS` | `3` | Attempts per run; the delay doubles after each failure. |
+| `BACKUP_CATCH_UP` | `true` | When the scheduler starts after today's time and the target has no verified daily archive of today, run at once. |
+| `BACKUP_RUN_ON_START` | `false` | Always run once when the scheduler starts. |
+| `BACKUP_ATTEMPTS` | `3` | Attempts per run; the delay doubles after each failure. A retry uploads the same ciphertext as the failed attempt when the capture had finished. |
 | `BACKUP_RETRY_DELAY` | `300` | Seconds before the first retry. |
-| `BACKUP_MAX_BYTES` | empty | Refuse to upload an archive larger than this. |
-| `BACKUP_PRUNE` | `false` | Delete old archives after a successful run. Prefer bucket lifecycle rules where available. |
-| `KEEP_DAILY`, `KEEP_WEEKLY`, `KEEP_MONTHLY` | `7`, `4`, `6` | Archives kept per tier when pruning. |
+| `BACKUP_ATTEMPT_TIMEOUT` | `3600` | Seconds one attempt may take; then its whole process group is stopped and the attempt fails with stage `timeout`. |
+| `BACKUP_MAX_BYTES` | `225000000` | Refuse to upload a larger archive (stage `size`). `0` disables. |
+| `BACKUP_WARN_BYTES` | `100000000` | Warn (log and webhook) above this archive size. `0` disables. |
+| `BACKUP_BUCKET_MAX_BYTES` | empty | Refuse to upload when the bytes stored under `BACKUP_TARGET` plus three copies of the new archive would exceed this (stage `budget`). |
+| `BACKUP_BUCKET_WARN_BYTES` | empty | Warn above this projected usage. |
+| `BACKUP_PRUNE` | `false` | Delete this name's old verified archives after a successful run. Prefer bucket lifecycle rules; with bucket locks, early deletes are rejected and the run fails at stage `prune`. |
+| `KEEP_DAILY`, `KEEP_WEEKLY`, `KEEP_MONTHLY` | `7`, `4`, `6` | Periods kept per tier when pruning. |
 | `ZSTD_LEVEL` | `10` | zstd compression level. |
 | `HC_PING_URL` | empty | Healthchecks.io ping URL (`https://hc-ping.com/<uuid>`). |
-| `ALERT_WEBHOOK_URL` | empty | Receives a JSON `POST` when a run fails. |
-| `BACKUP_STAGING` | `/tmp/db-backup` | Plaintext staging directory (mode 700). |
+| `ALERT_WEBHOOK_URL` | empty (off) | Optional: receives a JSON `POST` when a run fails or crosses a warning threshold. |
+| `BACKUP_STAGING` | `/tmp/db-backup` | Plaintext staging directory (mode 700). Must be on a tmpfs. |
+| `BACKUP_ALLOW_DISK_STAGING` | `false` | Allow staging outside a tmpfs (plaintext then reaches the container's writable layer). |
+| `BACKUP_LOCK_FILE` | `<staging>/state/lock` | Lock held for the whole run; put it on a shared volume to coordinate several containers. |
 
 ### S3-compatible target (Cloudflare R2)
 
@@ -89,7 +103,7 @@ BACKUP_PREFIX=<service>       # optional, one folder per service in a shared buc
 
 Use an **Object Read & Write** token limited to that bucket. Uploads use `--immutable` and never create buckets, so the token needs no admin rights. Pruning (off by default) also needs delete; with lifecycle rules it is not needed.
 
-Suggested lifecycle rules (R2: bucket → Settings → Object lifecycle rules), one set per prefix:
+Suggested lifecycle rules (R2: bucket → Settings → Object lifecycle rules), one set per prefix. The `.sha256` markers live next to their archives and expire with them:
 
 | Prefix | Delete after |
 | --- | --- |
@@ -123,22 +137,28 @@ Losing the identity makes every archive unrecoverable.
 
 ## Archive layout
 
-`<target>[/<prefix>]/daily/<name>-<YYYYMMDDTHHMMSSZ>.tar.zst.age`, `weekly/<name>-<YYYY-Www>.tar.zst.age`, `monthly/<name>-<YYYY-MM>.tar.zst.age`. Inside (after decryption):
+`<target>[/<prefix>]/daily/<name>-<YYYYMMDDTHHMMSSZ>.tar.zst.age`, `weekly/<name>-<YYYY-Www>.tar.zst.age`, `monthly/<name>-<YYYY-MM>.tar.zst.age`, each with a `<archive>.sha256` marker written after a verified readback. Archives without a marker (an upload whose readback failed, or anything else) are never trusted: `restore latest`, period checks and pruning skip them. When a period key is taken by an object that does not verify (keys are immutable and may be locked), the copy goes to `<name>-<period>.r1.tar.zst.age`, then `.r2`, and so on.
+
+Inside an archive (after decryption):
 
 ```
-MANIFEST              format, name, time, versions, databases, sources
-SHA256SUMS            every other file
-postgres/<db>.dump    pg_dump -Fc
-postgres/globals.sql  roles and grants, without passwords
-files/<absolute path> BACKUP_PATHS
-s3/<remote_bucket>/   objects, and s3/<remote_bucket>.lsjson with their metadata
+MANIFEST                 format, name, time, versions and counts
+SHA256SUMS               every other file
+postgres/DATABASES       dump file and hex-encoded database name, one per line
+postgres/<db>.dump       pg_dump -Fc (or %<hex>.dump for other names)
+postgres/globals.sql     roles and grants, without passwords
+files/<absolute path>    BACKUP_PATHS
+s3/SOURCES               folder and source, one per line
+s3/<encoded source>/     objects, with s3/<encoded source>.lsjson for their metadata
 ```
 
 ## Monitoring
 
-- **Healthchecks.io**: create a check with a daily period and about two hours of grace, then set `HC_PING_URL`. Each run pings `/start`, then the plain URL with a one-line summary on success or `/fail` with the failed stage. A missed run (host down, container stopped) alerts through the grace period.
-- **Webhook**: `ALERT_WEBHOOK_URL` gets `{"event":"backup_failed","name":...,"stage":...,"detail":...,"time":...,"text":...,"content":...}`. `text` and `content` make it post directly to Slack-compatible and Discord webhooks.
-- The container is healthy while its scheduler runs (`db-backup healthcheck`).
+- **Healthchecks.io**: create a check with a daily period and about two hours of grace, then set `HC_PING_URL`. Each run pings `/start`, then the plain URL with a one-line summary on success, or `/fail` with a fixed stage category (`config`, `postgres`, `pg_dump`, `pg_dumpall`, `paths`, `s3`, `manifest`, `encrypt`, `size`, `budget`, `upload`, `verify`, `prune`, `timeout`). A missed run (host down, container stopped) alerts through the grace period. Healthchecks can notify by email and through its native integrations.
+- **Webhook** (optional, off by default): `ALERT_WEBHOOK_URL` gets `{"event":"backup_failed"|"backup_warning","name":...,"stage":...,"detail":...,"time":...,"text":...,"content":...}`. `text` and `content` make it post directly to Slack-compatible and Discord webhooks.
+- The container is healthy while its scheduler runs (`db-backup healthcheck`). That shows the scheduler is alive, not that a backup succeeded; Healthchecks covers the latter.
+
+**Security note:** a webhook target must only display or forward the message. Never point `ALERT_WEBHOOK_URL` at an LLM agent or anything else that acts on the payload: its fields are plain text that a misconfiguration or a compromised host could influence. The Healthchecks and webhook URLs are credentials; keep them in `backup.env` or a `_FILE` secret.
 
 ## Restore
 
@@ -147,26 +167,31 @@ On a clean machine, with a read-only credential for the bucket:
 ```sh
 # restore.env: RCLONE_CONFIG_R2_* (read-only token), BACKUP_TARGET, BACKUP_PREFIX, BACKUP_NAME
 mkdir restore
-docker run --rm --user "$(id -u):$(id -g)" \
+docker run --rm --user "$(id -u):$(id -g)" --tmpfs /tmp:mode=1777 \
   --env-file restore.env \
   -v "$PWD/backup-identity.txt:/run/secrets/age-identity:ro" \
   -v "$PWD/restore:/restore" \
-  ghcr.io/jonasbpa/db-backup:0.1.0 restore latest
+  ghcr.io/jonasbpa/db-backup:0.1.0@sha256:<digest> restore latest
 ```
 
-Instead of `latest`, name an archive (`daily/<name>-<time>.tar.zst.age`, `monthly/<name>-<YYYY-MM>.tar.zst.age`) or a mounted local file (`/backups/...`). `list` shows what is stored.
+Instead of `latest` (the newest verified daily archive), name an archive (`daily/<name>-<time>.tar.zst.age`, `monthly/<name>-<YYYY-MM>.tar.zst.age`) or a mounted local file (`/backups/...`). `list` shows what is stored.
 
-`restore` downloads the archive, decrypts it, refuses unsafe paths, unpacks it into the empty `/restore` and verifies every checksum and dump. It never touches a database.
+`restore` downloads the archive, checks it against its published marker, decrypts it into private staging, refuses absolute paths, `..` components, hard links and links leaving the archive, and verifies the exact file inventory, every checksum and every dump. Only then does it move the tree into `/restore`, which must be empty; on any failure the destination is left as it was. It never touches a database.
 
-Load a dump into a fresh server (the `pg` command picks the client matching that server):
+### Load into a fresh cluster
+
+`pg-restore-all` loads a restored tree into a new, empty PostgreSQL cluster of the same or a newer major version (it refuses a cluster that already has databases):
 
 ```sh
 docker run --rm --network <net> -e PGHOST=<host> -e PGUSER=postgres -e PGPASSWORD=... \
-  -v "$PWD/restore:/restore:ro" ghcr.io/jonasbpa/db-backup:0.1.0 \
-  pg pg_restore --create --exit-on-error -d postgres /restore/postgres/<db>.dump
+  -v "$PWD/restore:/restore:ro" ghcr.io/jonasbpa/db-backup:0.1.0@sha256:<digest> pg-restore-all /restore
 ```
 
-Apply `postgres/globals.sql` first with `pg psql -f` when roles must be recreated (review it: role passwords are not included). Then check row counts, grants and extensions before switching anything over. Practice the restore before relying on the backups, and again after major version or tool changes.
+1. **Roles** from `globals.sql`, applied with `ON_ERROR_STOP`. Roles that already exist (such as the new cluster's bootstrap role) are not created again, and `GRANTED BY` is dropped, so the restoring role is recorded as grantor: PostgreSQL 16+ only accepts a grantor with ADMIN on the role, which the old bootstrap role lacks on a new cluster. Review `globals.sql` first. Role passwords are not in the backup: set them afterwards from your vault.
+2. **Maintenance database**: `postgres.dump` into the existing `postgres` database.
+3. **Every other database** with `pg_restore --create --exit-on-error`. Extensions used by the dumps must be installable on the new server.
+
+Then check row counts, owners, grants, extensions and row-level security as the application roles before switching anything over. Use `pg <psql|pg_restore|...>` for single steps; it picks the client matching the server. Practice the restore before relying on the backups, and again after major version or tool changes.
 
 ## Development
 
@@ -185,7 +210,7 @@ Release Please acts through a GitHub App, because events made with `GITHUB_TOKEN
 
 ### Pulling a private image from another repository's workflow
 
-While the package is private, give the consuming repository read access (package settings → Manage Actions access → Add repository → Read). Its workflow can then log in to `ghcr.io` with its own `GITHUB_TOKEN` (`permissions: packages: read`) and pull the pinned version.
+While the package is private, give the consuming repository read access (package settings → Manage Actions access → Add repository → Read). Its workflow can then log in to `ghcr.io` with its own `GITHUB_TOKEN` (`permissions: packages: read`) and pull the pinned digest. On a workstation, log in with a personal access token that has `read:packages`.
 
 ## License
 
