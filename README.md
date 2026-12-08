@@ -158,7 +158,7 @@ s3/<encoded source>/     objects, with s3/<encoded source>.lsjson for their meta
 - **Webhook** (optional, off by default): `ALERT_WEBHOOK_URL` gets `{"event":"backup_failed"|"backup_warning","name":...,"stage":...,"detail":...,"time":...,"text":...,"content":...}`. `text` and `content` make it post directly to Slack-compatible and Discord webhooks.
 - The container is healthy while its scheduler runs (`db-backup healthcheck`). That shows the scheduler is alive, not that a backup succeeded; Healthchecks covers the latter.
 
-**Security note:** a webhook target must only display or forward the message. Never point `ALERT_WEBHOOK_URL` at an LLM agent or anything else that acts on the payload: its fields are plain text that a misconfiguration or a compromised host could influence. The Healthchecks and webhook URLs are credentials; keep them in `backup.env` or a `_FILE` secret.
+**Security note:** a webhook target must only display or forward the message. Never point `ALERT_WEBHOOK_URL` at an LLM agent or anything else that acts on the payload: its fields are plain text that a misconfiguration or a compromised host could influence. The Healthchecks and webhook URLs are credentials; keep them in `backup.env` or a `_FILE` secret. The image hands them to curl through its config on stdin, so they never appear in process arguments or logs.
 
 ## Restore
 

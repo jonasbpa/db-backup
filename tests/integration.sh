@@ -71,13 +71,15 @@ docker run -d --name "$id-minio" --network "$net" --network-alias minio \
 	-e MINIO_ROOT_USER=itest -e "MINIO_ROOT_PASSWORD=$MINIO_SECRET" "$MINIO_IMAGE" server /data >/dev/null
 # Records each request as "<method> <path> <body>" and answers 200.
 docker run -d --name "$id-hc" --network "$net" --network-alias hc "$RECEIVER_IMAGE" python -c '
-import http.server
+import http.server, time
 class H(http.server.BaseHTTPRequestHandler):
     def record(self, method):
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n).decode() if n else ""
         with open("/tmp/requests", "a") as f:
             f.write(f"{method} {self.path} {body}\n")
+        if self.path.startswith("/slow/"):
+            time.sleep(3)
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"OK")
@@ -349,6 +351,22 @@ done
 docker logs "$id-sched2" >>"$logs" 2>&1
 ! docker logs "$id-sched2" 2>&1 | grep 'running now' >/dev/null || fail "catch-up ran although today's backup exists"
 docker rm -f "$id-sched2" >/dev/null
+
+step "ping and webhook URLs never appear in process arguments"
+# The receiver holds /slow/ requests for 3 s; meanwhile every process's argv is snapshotted to a file
+# (grepping live would put the token into grep's own argv) and searched afterwards.
+argv_check=$(dbb -e "HC_PING_URL=http://hc:8080/slow/$HC_TOKEN" -e "ALERT_WEBHOOK_URL=http://hc:8080/slow/alert-$HC_TOKEN" \
+	-e BACKUP_NAME=itest "$IMAGE" sh -c '
+	. /usr/local/lib/db-backup/common.sh
+	hc_ping "" "body" &
+	alert_failure test detail &
+	sleep 1
+	for f in /proc/[0-9]*/cmdline; do tr "\0" " " <"$f" 2>/dev/null; echo; done >/tmp/argv
+	wait
+	printf "curl=%s token=%s\n" "$(grep -c "^curl --config -" /tmp/argv)" "$(grep -cF "${HC_PING_URL##*/}" /tmp/argv)"')
+[[ "$argv_check" == *"curl=2 token=0"* ]] || fail "expected two curl processes without the URL in argv, got: ${argv_check//$HC_TOKEN/<token>}"
+requests | grep "^POST /slow/$HC_TOKEN body" >/dev/null || fail "slow ping not delivered"
+requests | grep "^POST /slow/alert-$HC_TOKEN {\"event\":\"backup_failed\"" >/dev/null || fail "slow alert not delivered"
 
 step "no secret in any log"
 for s in "$PG_PASSWORD" "$MINIO_SECRET" "$HC_TOKEN" \

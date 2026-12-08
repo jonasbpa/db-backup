@@ -137,14 +137,27 @@ pg_server_major() {
 
 # --- Monitoring ---------------------------------------------------------------------------------
 
-# http_send <url> [body] [content-type]. Errors are discarded so the URL (a credential) is never
-# printed.
+# Quotes a value for a curl config file (backslash and double quote escaped, control characters
+# dropped).
+curl_quote() {
+	printf '"%s"' "$(printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+}
+
+# http_send <url> [body] [content-type]. The URL and body reach curl through its config on stdin,
+# never through process arguments, because Healthchecks and webhook URLs are credentials. curl's
+# own errors are discarded so it cannot echo the URL.
 http_send() {
-	if [ -n "${2:-}" ]; then
-		wget -q -O /dev/null -T 15 --header "Content-Type: ${3:-text/plain}" --post-data "$2" "$1" 2>/dev/null
-	else
-		wget -q -O /dev/null -T 15 "$1" 2>/dev/null
-	fi
+	{
+		echo 'silent'
+		echo 'fail'
+		echo 'max-time = 15'
+		echo 'output = "/dev/null"'
+		echo "url = $(curl_quote "$1")"
+		if [ -n "${2:-}" ]; then
+			echo "header = $(curl_quote "Content-Type: ${3:-text/plain}")"
+			echo "data-raw = $(curl_quote "$2")"
+		fi
+	} | curl --config - 2>/dev/null
 }
 
 # hc_ping [start|fail|""] [body]. Never logs the URL: the ping UUID is a credential.

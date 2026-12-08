@@ -26,8 +26,10 @@ ARG VERSION=dev
 
 # PostgreSQL clients for both supported server majors live side by side under
 # /usr/libexec/postgresql<major>; the scripts pick the one that matches the server.
-# BusyBox provides sh, tar, wget (TLS verified through ssl_client) and flock.
+# curl sends the Healthchecks and webhook requests with the URL on stdin, never in argv.
+# BusyBox provides sh, tar, setsid and flock.
 RUN apk add --no-cache \
+		curl \
 		postgresql16-client \
 		postgresql18-client \
 		rclone \
