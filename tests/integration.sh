@@ -35,7 +35,13 @@ cleanup() {
 	docker network rm "$net" >/dev/null 2>&1 || true
 	rm -rf "$tmp" 2>/dev/null || { docker run --rm --user 0 -v "$tmp:/t" --entrypoint sh "$IMAGE" -c 'rm -rf /t/*' && rm -rf "$tmp"; } || true
 }
-trap cleanup EXIT
+# Keep the failing command's status: cleanup ends with || true.
+on_exit() {
+	local rc=$?
+	cleanup
+	exit "$rc"
+}
+trap on_exit EXIT
 
 step() { printf '\n==> %s\n' "$*"; }
 fail() {
