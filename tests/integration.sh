@@ -68,6 +68,13 @@ dbb_disk() {
 	return "${PIPESTATUS[0]}"
 }
 
+step "backup and restore regressions with fault injection"
+tests_dir=$(cd "$(dirname "$0")" && pwd)
+for regression in marker repair-budget marker-budget latest spaces concurrent; do
+	docker run --rm --tmpfs /tmp:mode=1777,exec -v "$tests_dir/regressions.sh:/regressions.sh:ro" \
+		"$IMAGE" sh /regressions.sh "$regression"
+done
+
 step "start PostgreSQL 16 (two clusters), MinIO and the ping receiver"
 for image in "$PG_IMAGE" "$MINIO_IMAGE" "$RECEIVER_IMAGE"; do docker pull -q "$image" >/dev/null; done
 docker network create "$net" >/dev/null

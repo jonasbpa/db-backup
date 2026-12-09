@@ -33,9 +33,15 @@ if [ "$ref" = latest ]; then
 	candidates=$(rclone_q lsf --files-only "$(target_path daily)/" | verified_candidates "$BACKUP_NAME" daily |
 		sed 's#^#daily/#')
 	[ -n "$candidates" ] || die "no verified archive found under daily/"
+	set --
+	while IFS= read -r candidate; do
+		set -- "$@" "$candidate"
+	done <<EOF
+$candidates
+EOF
 	require_marker=yes
 else
-	candidates=$ref
+	set -- "$ref"
 	require_marker=no
 fi
 
@@ -50,7 +56,7 @@ trap cleanup EXIT
 trap 'exit 143' TERM INT
 
 chosen=
-for candidate in $candidates; do
+for candidate do
 	case "$candidate" in
 	/* | *:*) src=$candidate ;;
 	*)
@@ -59,10 +65,21 @@ for candidate in $candidates; do
 		;;
 	esac
 	name=$(basename "$candidate" "$ARCHIVE_SUFFIX")
-	[ ! -e "$dest/$name" ] || die "$dest/$name already exists"
+	if [ -e "$dest/$name" ] || [ -L "$dest/$name" ]; then die "$dest/$name already exists"; fi
 	log "downloading $candidate"
 	rm -f "$work/archive" "$work/marker"
-	rclone_q copyto "$src" "$work/archive"
+	rc=0
+	rclone_q copyto "$src" "$work/archive" || rc=$?
+	if [ "$rc" -ne 0 ]; then
+		[ "$require_marker" = yes ] || exit "$rc"
+		case "$rc" in
+		3) rclone_q lsf --files-only "$(target_path daily)/" >/dev/null || exit "$rc" ;;
+		4) ;;
+		*) exit "$rc" ;;
+		esac
+		log "warning: $candidate disappeared after listing; trying the next archive"
+		continue
+	fi
 	sha=$(sha256sum "$work/archive" | awk '{print $1}')
 	log "archive sha256 $sha"
 	# The marker written when the archive was published, when there is one.
@@ -127,8 +144,12 @@ done
 # in one step, so <dest>/<name> is either absent or complete.
 partial=$(mktemp -d "$dest/.restore.XXXXXX")
 cp -a "$work/tree/." "$partial/"
-[ ! -e "$dest/$name" ] || die "$dest/$name appeared during the restore"
-mv "$partial" "$dest/$name"
+(
+	# Lock the destination directory itself so there is no lock file to publish or clean up.
+	flock -x 9
+	if [ -e "$dest/$name" ] || [ -L "$dest/$name" ]; then die "$dest/$name appeared during the restore"; fi
+	mv -T -- "$partial" "$dest/$name"
+) 9<"$dest"
 partial=
 
 log "restored and verified $(grep -c . "$dest/$name/SHA256SUMS") files into $dest/$name"

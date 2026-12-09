@@ -214,7 +214,7 @@ archive="$OUTBOX/archive"
 week=$(date -u -d "$(echo "$stamp" | sed 's/^\(....\)\(..\)\(..\)T.*/\1-\2-\3/')" +%G-W%V)
 month=$(echo "$stamp" | sed 's/^\(....\)\(..\).*/\1-\2/')
 
-# --- 2. Guardrails ------------------------------------------------------------------------------
+# --- 2. Archive size --------------------------------------------------------------------------
 
 target=$(target_root)
 max=${BACKUP_MAX_BYTES:-225000000}
@@ -227,25 +227,107 @@ if [ "$warn" -gt 0 ] && [ "$bytes" -gt "$warn" ]; then
 	log "warning: archive is $bytes bytes, above BACKUP_WARN_BYTES ($warn)"
 	alert_event backup_warning size "archive is $bytes bytes, above $warn"
 fi
-if [ -n "${BACKUP_BUCKET_MAX_BYTES:-}${BACKUP_BUCKET_WARN_BYTES:-}" ]; then
+# --- 3. Plan, budget and publish ----------------------------------------------------------------
+
+listing() { # listing <tier>: file names in that tier (empty when it does not exist yet)
+	local rc=0
+	rclone_q lsf --files-only "$target/$1/" 2>"$work/listing-error" || rc=$?
+	# rclone exit 3 means directory not found. Other failures make the plan unsafe.
+	case "$rc" in
+	0 | 3) return 0 ;;
+	*) cat "$work/listing-error" >&2; return "$rc" ;;
+	esac
+}
+
+readback() { # readback <key>: SHA-256 of the stored object
+	rclone_q cat "$target/$1" | sha256sum | awk '{print $1}'
+}
+
+marker() { # marker <file>: contents for a copy verified against the local archive
+	printf '%s  %s\n' "$sha" "$1"
+}
+
+# Plan exactly the writes publication will make. An existing marker is immutable, even when
+# empty or malformed. A verified weekly/monthly copy for the period needs no writes.
+plan_tier() {
+	local tier=$1 base=$2 reuse=$3 list n key want have upload mark
+	stage "verify:$tier"
+	list=$(listing "$tier")
+	for n in '' .r1 .r2 .r3 .r4 .r5; do
+		key="$base$n$ARCHIVE_SUFFIX"
+		mark=yes
+		want=
+		if printf '%s\n' "$list" | grep -Fx "$key.sha256" >/dev/null; then
+			mark=no
+			want=$(rclone_q cat "$target/$tier/$key.sha256" | awk '{print $1}')
+		fi
+		upload=yes
+		if printf '%s\n' "$list" | grep -Fx "$key" >/dev/null; then
+			upload=no
+			have=$(readback "$tier/$key")
+			if [ "$have" != "$sha" ]; then
+				if [ "$reuse" = yes ] && [ "$have" = "$want" ]; then
+					log "$tier/$key is a verified copy for this period; kept"
+					return 0
+				fi
+				log "warning: $tier/$key does not verify against this archive or its marker; trying the next key"
+				continue
+			fi
+		fi
+		if [ "$mark" = no ] && [ "$want" != "$sha" ]; then
+			log "warning: $tier/$key has an incompatible marker; trying the next key"
+			continue
+		fi
+		printf '%s %s %s\n' "$key" "$upload" "$mark" >"$work/$tier.plan"
+		return 0
+	done
+	die "no usable key left for $tier/$base"
+}
+
+publish_tier() {
+	local tier=$1 key upload mark
+	[ -f "$work/$tier.plan" ] || return 0
+	read -r key upload mark <"$work/$tier.plan"
+	if [ "$upload" = yes ]; then
+		stage "upload:$tier"
+		rclone_q copyto --immutable "$archive" "$target/$tier/$key"
+		stage "verify:$tier"
+		[ "$(readback "$tier/$key")" = "$sha" ] || die "uploaded $tier/$key does not match the local archive"
+	elif [ "$mark" = yes ]; then
+		stage "verify:$tier"
+	fi
+	[ "$mark" = no ] || marker "$key" | rclone_q rcat "$target/$tier/$key.sha256"
+	log "verified $tier/$key"
+	uploaded="$uploaded $tier/$key"
+}
+
+plan() {
+	case "$1" in
+	daily) plan_tier daily "$BACKUP_NAME-$stamp" no ;;
+	weekly) plan_tier weekly "$BACKUP_NAME-$week" yes ;;
+	monthly) plan_tier monthly "$BACKUP_NAME-$month" yes ;;
+	esac
+}
+
+budgeted=${BACKUP_BUCKET_MAX_BYTES:-}${BACKUP_BUCKET_WARN_BYTES:-}
+if [ -n "$budgeted" ]; then
+	for tier in daily weekly monthly; do
+		plan "$tier"
+	done
 	stage budget
-	# A local target may not exist before its first archive; a bucket must exist, so any listing
-	# error there fails the run.
+	# A local target may not exist before its first archive; a bucket must exist.
 	case "$BACKUP_TARGET" in
 	/*) mkdir -p "$BACKUP_TARGET" ;;
 	esac
-	# The whole BACKUP_TARGET (all prefixes), plus one copy of this archive per tier that has no
-	# object for its key yet (a retry after a partial upload only adds what is still missing).
 	used=$(rclone_q size --json "${BACKUP_TARGET%/}" | sed -n 's/.*"bytes":\([0-9]*\).*/\1/p')
 	is_uint "$used" || die "cannot measure the bucket usage"
-	due=0
-	for pair in "daily:$BACKUP_NAME-$stamp" "weekly:$BACKUP_NAME-$week" "monthly:$BACKUP_NAME-$month"; do
-		if ! rclone_q lsf --files-only "$target/${pair%%:*}/" 2>/dev/null |
-			grep -E "^${pair#*:}(\\.r[0-9]+)?\\.tar\\.zst\\.age\$" >/dev/null; then
-			due=$((due + 1))
-		fi
+	projected=$used
+	for tier in daily weekly monthly; do
+		[ -f "$work/$tier.plan" ] || continue
+		read -r key upload mark <"$work/$tier.plan"
+		[ "$upload" = no ] || projected=$((projected + bytes))
+		[ "$mark" = no ] || projected=$((projected + $(marker "$key" | wc -c)))
 	done
-	projected=$((used + due * bytes))
 	if [ -n "${BACKUP_BUCKET_MAX_BYTES:-}" ] && [ "$projected" -gt "$BACKUP_BUCKET_MAX_BYTES" ]; then
 		die "bucket holds $used bytes; with this archive it could reach $projected, above BACKUP_BUCKET_MAX_BYTES; nothing uploaded"
 	fi
@@ -255,77 +337,11 @@ if [ -n "${BACKUP_BUCKET_MAX_BYTES:-}${BACKUP_BUCKET_WARN_BYTES:-}" ]; then
 	fi
 fi
 
-# --- 3. Publish and verify ----------------------------------------------------------------------
-
-listing() { # listing <tier>: file names in that tier (empty when it does not exist yet)
-	rclone_q lsf --files-only "$target/$1/" 2>/dev/null || true
-}
-
-readback() { # readback <key>: SHA-256 of the stored object
-	rclone_q cat "$target/$1" | sha256sum | awk '{print $1}'
-}
-
-mark() { # mark <tier> <file>: records a verified copy (only ever written once per key)
-	printf '%s  %s\n' "$sha" "$2" | rclone_q rcat "$target/$1/$2.sha256"
-}
-
-# publish <tier> <base> <reuse>: stores the archive as <base>.tar.zst.age, or <base>.rN.tar.zst.age
-# when that key is unusable. Objects and markers are never overwritten (keys are immutable and may
-# be locked): an existing marker is read and either reused (same digest) or, when it names another
-# digest, makes the key unusable. With reuse=yes, an existing verified copy of the same period
-# satisfies the tier.
-publish() {
-	tier=$1
-	base=$2
-	stage "verify:$tier"
-	list=$(listing "$tier")
-	for n in '' .r1 .r2 .r3 .r4 .r5; do
-		key="$base$n$ARCHIVE_SUFFIX"
-		want=
-		if printf '%s\n' "$list" | grep -Fx "$key.sha256" >/dev/null; then
-			want=$(rclone_q cat "$target/$tier/$key.sha256" | awk '{print $1}')
-		fi
-		if printf '%s\n' "$list" | grep -Fx "$key" >/dev/null; then
-			have=$(readback "$tier/$key")
-			if [ "$have" = "$sha" ] && [ -z "$want" ]; then
-				mark "$tier" "$key"
-				log "$tier/$key already holds this archive; verified"
-				uploaded="$uploaded $tier/$key"
-				return 0
-			fi
-			if [ "$have" = "$sha" ] && [ "$want" = "$sha" ]; then
-				log "$tier/$key already holds this archive, verified earlier"
-				uploaded="$uploaded $tier/$key"
-				return 0
-			fi
-			if [ "$3" = yes ] && [ -n "$want" ] && [ "$have" = "$want" ]; then
-				log "$tier/$key is a verified copy for this period; kept"
-				return 0
-			fi
-			log "warning: $tier/$key does not verify against this archive or its marker; trying the next key"
-			continue
-		fi
-		# No object, but a marker naming another archive: an orphan that may be locked.
-		if [ -n "$want" ] && [ "$want" != "$sha" ]; then
-			log "warning: $tier/$key has a marker for another archive; trying the next key"
-			continue
-		fi
-		stage "upload:$tier"
-		rclone_q copyto --immutable "$archive" "$target/$tier/$key"
-		stage "verify:$tier"
-		[ "$(readback "$tier/$key")" = "$sha" ] || die "uploaded $tier/$key does not match the local archive"
-		[ -n "$want" ] || mark "$tier" "$key"
-		log "uploaded and verified $tier/$key"
-		uploaded="$uploaded $tier/$key"
-		return 0
-	done
-	die "no usable key left for $tier/$base"
-}
-
 uploaded=
-publish daily "$BACKUP_NAME-$stamp" no
-publish weekly "$BACKUP_NAME-$week" yes
-publish monthly "$BACKUP_NAME-$month" yes
+for tier in daily weekly monthly; do
+	[ -n "$budgeted" ] || plan "$tier"
+	publish_tier "$tier"
+done
 
 # --- 4. Prune -----------------------------------------------------------------------------------
 
