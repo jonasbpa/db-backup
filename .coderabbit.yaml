@@ -19,3 +19,15 @@ reviews:
       instructions: >-
         Check immutable publication, complete backups, clean failure recovery and credential
         handling. Verify shell behavior on BusyBox and when an operation is retried.
+    - path: 'tests/**'
+      instructions: >-
+        Expect regression coverage for backup, retry and restore behavior. Test data and
+        credentials are synthetic and generated per run.
+    - path: '{README.md,docs/**}'
+      instructions: >-
+        Variables, defaults, commands and archive paths must match src/. Examples use placeholders,
+        never real hosts, accounts or credentials.
+  tools:
+    # The docs keep long table rows and unwrapped paragraphs.
+    markdownlint:
+      enabled: false
