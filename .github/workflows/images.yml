@@ -105,7 +105,7 @@ jobs:
             echo "org.opencontainers.image.version=$VERSION"
             echo "org.opencontainers.image.revision=$(git rev-parse HEAD)"
             echo "org.opencontainers.image.title=db-backup"
-            echo "org.opencontainers.image.description=Encrypted PostgreSQL, file and S3 backups to S3-compatible storage"
+            echo "org.opencontainers.image.description=Encrypted PostgreSQL, Redis, file and S3 backups to S3-compatible storage"
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
@@ -129,6 +129,7 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           build-args: VERSION=${{ env.VERSION }}
+          provenance: mode=max
           labels: ${{ steps.labels.outputs.value }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=release-${{ matrix.arch }}
@@ -190,7 +191,7 @@ jobs:
             --annotation "index:org.opencontainers.image.source=$SOURCE" \
             --annotation "index:org.opencontainers.image.licenses=MIT" \
             --annotation "index:org.opencontainers.image.version=$VERSION" \
-            --annotation "index:org.opencontainers.image.description=Encrypted PostgreSQL, file and S3 backups" \
+            --annotation "index:org.opencontainers.image.description=Encrypted PostgreSQL, Redis, file and S3 backups" \
             "${sources[@]}"
           digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
