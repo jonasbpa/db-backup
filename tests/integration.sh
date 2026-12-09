@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Many container scripts below are single-quoted on purpose (they expand inside the container), and
+# ls output is only compared against fixed fixture names.
+# shellcheck disable=SC2016,SC2012
 # End-to-end test against throwaway containers: PostgreSQL 16 (source, and a fresh cluster with a
 # different bootstrap role), MinIO (source buckets and backup target) and a small HTTP receiver
 # standing in for Healthchecks.io and the alert webhook.
@@ -28,7 +31,7 @@ MINIO_SECRET=minio-secret-$RANDOM$RANDOM
 HC_TOKEN=hc-token-$RANDOM$RANDOM
 
 cleanup() {
-	docker rm -f "$id-pg" "$id-pg2" "$id-minio" "$id-hc" "$id-sched" "$id-sched2" >/dev/null 2>&1 || true
+	docker rm -f "$id-pg" "$id-pg2" "$id-minio" "$id-hc" "$id-sched" "$id-sched2" "$id-sched3" >/dev/null 2>&1 || true
 	docker network rm "$net" >/dev/null 2>&1 || true
 	rm -rf "$tmp" 2>/dev/null || { docker run --rm --user 0 -v "$tmp:/t" --entrypoint sh "$IMAGE" -c 'rm -rf /t/*' && rm -rf "$tmp"; } || true
 }
@@ -80,6 +83,11 @@ class H(http.server.BaseHTTPRequestHandler):
             f.write(f"{method} {self.path} {body}\n")
         if self.path.startswith("/slow/"):
             time.sleep(3)
+        if self.path.startswith("/redirect/"):
+            self.send_response(302)
+            self.send_header("Location", "/elsewhere")
+            self.end_headers()
+            return
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"OK")
@@ -134,10 +142,12 @@ for _ in $(seq 60); do
 	sleep 1
 done
 dbb "$IMAGE" rclone --log-level ERROR mkdir m:backups
-# Two source paths that a naive "replace / and : with _" would map to the same folder.
-dbb "$IMAGE" sh -c 'mkdir -p /tmp/o/img /tmp/o/a_b /tmp/o/a/b && head -c 50000 /dev/urandom >/tmp/o/img/a.png &&
-	echo note >/tmp/o/readme.txt && echo one >/tmp/o/a_b/x.txt && echo two >/tmp/o/a/b/y.txt &&
-	rclone --log-level ERROR copy /tmp/o m:source'
+# Two source paths that a naive "replace / and : with _" would map to the same folder, and a source
+# whose name looks like another source's metadata file.
+dbb "$IMAGE" sh -c 'mkdir -p /tmp/o/img /tmp/o/a_b /tmp/o/a/b /tmp/o/foo /tmp/o/foo.lsjson &&
+	head -c 50000 /dev/urandom >/tmp/o/img/a.png && echo note >/tmp/o/readme.txt &&
+	echo one >/tmp/o/a_b/x.txt && echo two >/tmp/o/a/b/y.txt && echo three >/tmp/o/foo/z.txt &&
+	echo four >/tmp/o/foo.lsjson/w.txt && rclone --log-level ERROR copy /tmp/o m:source'
 
 step "generate age identities (test only; real identities stay offline)"
 # A post-quantum hybrid identity (age1pq1... recipient, age >= 1.3.0) and a classic X25519 one;
@@ -154,7 +164,7 @@ common=(
 	-e "AGE_RECIPIENTS=$recipient"
 	-e PGHOST=pg -e PGUSER=app -e "PGPASSWORD=$PG_PASSWORD"
 	-e BACKUP_PATHS=/data
-	-e "BACKUP_S3_SOURCES=m:source m:source/a_b m:source/a/b"
+	-e "BACKUP_S3_SOURCES=m:source m:source/a_b m:source/a/b m:source/foo m:source/foo.lsjson"
 	-e BACKUP_ATTEMPTS=1
 	-e "HC_PING_URL=http://hc:8080/hc/$HC_TOKEN"
 	-e "ALERT_WEBHOOK_URL=http://hc:8080/alert/$HC_TOKEN"
@@ -201,48 +211,93 @@ ls_tier daily | grep -Fx itest-29991231T000000Z.tar.zst.age >/dev/null || fail "
 
 step "plaintext never reaches the target"
 newest=$(verified itest daily | sort | tail -n 1)
-dbb "$IMAGE" rclone --log-level ERROR cat --head 64 "m:backups/itest/daily/${newest%.sha256}" |
+newest=${newest%.sha256}
+dbb "$IMAGE" rclone --log-level ERROR cat --head 64 "m:backups/itest/daily/$newest" |
 	grep 'age-encryption.org/v1' >/dev/null || fail "archive is not an age file"
 
-step "restore latest picks the newest verified archive (post-quantum identity)"
+step "a retry reuses an existing marker instead of writing it again"
+# One container, two capture attempts with the same archive: the first publishes the daily copy and
+# then fails on weekly (every weekly key is taken by an object that does not verify); the second
+# runs after those objects are gone. The daily marker must not be written again: under bucket locks
+# it cannot be.
+retry_out=$(dbb -e BACKUP_NAME=itest "${common[@]}" -e BACKUP_TARGET=m:backups -e BACKUP_PREFIX=retry \
+	-e PG_DATABASES=second -e BACKUP_PATHS= -e BACKUP_S3_SOURCES= "$IMAGE" sh -c '
+	r() { rclone --log-level ERROR "$@"; }
+	T=m:backups/retry
+	W=$(date -u +%G-W%V)
+	mkdir -p /tmp/db-backup/state
+	for k in "" .r1 .r2 .r3 .r4 .r5; do printf x | r rcat "$T/weekly/itest-$W$k.tar.zst.age"; done
+	if sh /usr/local/lib/db-backup/capture.sh 2>/dev/null; then echo "first=ok"; else echo "first=failed"; fi
+	m=$(r lsf --files-only "$T/daily/" | grep "\.sha256$")
+	t1=$(r lsjson "$T/daily/$m" | sed -n "s/.*\"ModTime\":\"\([^\"]*\)\".*/\1/p")
+	r delete "$T/weekly/"
+	sleep 2
+	if sh /usr/local/lib/db-backup/capture.sh 2>/dev/null; then echo "second=ok"; else echo "second=failed"; fi
+	t2=$(r lsjson "$T/daily/$m" | sed -n "s/.*\"ModTime\":\"\([^\"]*\)\".*/\1/p")
+	if [ -n "$t1" ] && [ "$t1" = "$t2" ]; then echo "marker=kept"; else echo "marker=rewritten"; fi
+	echo "daily=$(r lsf --files-only "$T/daily/" | grep -c "\.tar\.zst\.age$")"')
+for want in first=failed second=ok marker=kept daily=1; do
+	[[ "$retry_out" == *"$want"* ]] || fail "retry: expected $want in: $retry_out"
+done
+
+step "restore latest skips an archive whose marker does not match"
+# A newer daily archive whose marker names another digest, and an older valid copy.
+printf 'garbage' | dbb -i "$IMAGE" rclone --log-level ERROR rcat m:backups/itest/daily/itest-29990102T000000Z.tar.zst.age
+printf '%064d  x\n' 0 |
+	dbb -i "$IMAGE" rclone --log-level ERROR rcat m:backups/itest/daily/itest-29990102T000000Z.tar.zst.age.sha256
+dbb "$IMAGE" rclone --log-level ERROR copyto "m:backups/itest/daily/$newest" \
+	m:backups/itest/daily/itest-29990101T000000Z.tar.zst.age
+dbb "$IMAGE" rclone --log-level ERROR copyto "m:backups/itest/daily/$newest.sha256" \
+	m:backups/itest/daily/itest-29990101T000000Z.tar.zst.age.sha256
 # As the host user, so the restored files (modes 600/700) are readable by this script.
 me=(--user "$(id -u):$(id -g)")
 dbb "${me[@]}" -e BACKUP_NAME=itest "${s3target[@]}" \
 	-v "$tmp/age/identity:/run/secrets/age-identity:ro" -v "$tmp/restore:/restore" "$IMAGE" restore latest
+[ "$(ls -A "$tmp/restore")" = itest-29990101T000000Z ] || fail "latest should fall back to the valid archive, got: $(ls -A "$tmp/restore")"
+R=$tmp/restore/itest-29990101T000000Z
 # "foo bar", "it's" and "a=b" are stored under their hex names.
 for f in app.dump second.dump postgres.dump globals.sql DATABASES '%666f6f20626172.dump' '%69742773.dump' \
 	'%613d62.dump'; do
-	[ -f "$tmp/restore/postgres/$f" ] || fail "postgres/$f missing"
+	[ -f "$R/postgres/$f" ] || fail "postgres/$f missing"
 done
-[ "$(grep -c . "$tmp/restore/postgres/DATABASES")" = 6 ] || fail "expected 6 databases in the inventory"
-grep -q "pg_dump_version: 16" "$tmp/restore/MANIFEST" || fail "pg_dump 16 should dump a 16 server"
-cmp "$tmp/data/sub/file.txt" "$tmp/restore/files/data/sub/file.txt" || fail "file differs"
-cmp "$tmp/data/blob.bin" "$tmp/restore/files/data/blob.bin" || fail "blob differs"
-[ -f "$tmp/restore/s3/m%3Asource/img/a.png" ] || fail "object missing"
-[ "$(cat "$tmp/restore/s3/m%3Asource%2Fa_b/x.txt")" = one ] || fail "a_b source missing"
-[ "$(cat "$tmp/restore/s3/m%3Asource%2Fa%2Fb/y.txt")" = two ] || fail "a/b source missing"
-[ ! -e "$tmp/restore/s3/m%3Asource%2Fa_b/y.txt" ] || fail "S3 sources were merged"
-[ -s "$tmp/restore/s3/m%3Asource%2Fa_b.lsjson" ] || fail "object listing missing"
-[ ! -e "$tmp/restore/.db-backup-restore.partial" ] || fail "partial directory left behind"
+[ "$(grep -c . "$R/postgres/DATABASES")" = 6 ] || fail "expected 6 databases in the inventory"
+grep -q "pg_dump_version: 16" "$R/MANIFEST" || fail "pg_dump 16 should dump a 16 server"
+cmp "$tmp/data/sub/file.txt" "$R/files/data/sub/file.txt" || fail "file differs"
+cmp "$tmp/data/blob.bin" "$R/files/data/blob.bin" || fail "blob differs"
+[ -f "$R/s3/m%3Asource/objects/img/a.png" ] || fail "object missing"
+[ "$(cat "$R/s3/m%3Asource%2Fa_b/objects/x.txt")" = one ] || fail "a_b source missing"
+[ "$(cat "$R/s3/m%3Asource%2Fa%2Fb/objects/y.txt")" = two ] || fail "a/b source missing"
+[ ! -e "$R/s3/m%3Asource%2Fa_b/objects/y.txt" ] || fail "S3 sources were merged"
+[ "$(cat "$R/s3/m%3Asource%2Ffoo/objects/z.txt")" = three ] || fail "foo source missing"
+[ "$(cat "$R/s3/m%3Asource%2Ffoo.lsjson/objects/w.txt")" = four ] || fail "foo.lsjson source missing"
+[ -s "$R/s3/m%3Asource%2Ffoo/metadata.lsjson" ] || fail "object listing missing"
 
-step "a bad archive or a non-empty destination leaves the destination alone"
+step "failed or repeated restores leave the destination alone; publishing is one rename"
 if dbb "${me[@]}" "${s3target[@]}" -v "$tmp/age/identity:/run/secrets/age-identity:ro" -v "$tmp/restore2:/restore" \
 	"$IMAGE" restore daily/itest-29991231T000000Z.tar.zst.age; then
 	fail "an archive that does not decrypt must fail"
 fi
 [ -z "$(ls -A "$tmp/restore2")" ] || fail "a failed restore wrote into the destination"
+# restore3 already holds a file: the archive lands next to it, and restoring it again is refused.
+dbb "${me[@]}" -e BACKUP_NAME=itest "${s3target[@]}" -v "$tmp/age/identity:/run/secrets/age-identity:ro" \
+	-v "$tmp/restore3:/restore" "$IMAGE" restore latest
 if dbb "${me[@]}" -e BACKUP_NAME=itest "${s3target[@]}" -v "$tmp/age/identity:/run/secrets/age-identity:ro" \
 	-v "$tmp/restore3:/restore" "$IMAGE" restore latest; then
-	fail "a non-empty destination must be refused"
+	fail "restoring over an existing restore must be refused"
 fi
-[ "$(ls -A "$tmp/restore3")" = existing.txt ] && [ "$(cat "$tmp/restore3/existing.txt")" = keep ] ||
-	fail "the non-empty destination was changed"
+[ "$(ls -A "$tmp/restore3" | sort | tr '\n' ' ')" = "existing.txt itest-29990101T000000Z " ] &&
+	[ "$(cat "$tmp/restore3/existing.txt")" = keep ] || fail "the destination was changed: $(ls -A "$tmp/restore3")"
+# A destination too small for the tree: the copy fails and nothing is published, not even MANIFEST.
+small=$(dbb "${me[@]}" -e BACKUP_NAME=itest "${s3target[@]}" -v "$tmp/age/identity:/run/secrets/age-identity:ro" \
+	--tmpfs /restore:size=64k,mode=1777 "$IMAGE" sh -c \
+	'if db-backup restore latest /restore >/dev/null 2>&1; then echo rc=0; else echo rc=failed; fi; echo "left=$(ls -A /restore | wc -l)"')
+[[ "$small" == *"rc=failed"* && "$small" == *"left=0"* ]] || fail "a failed publish left files behind: $small"
 if dbb "${me[@]}" -e BACKUP_NAME=itest "${s3target[@]}" -v "$tmp/restore2:/restore" "$IMAGE" restore latest; then
 	fail "restore must require an identity"
 fi
 
 step "pg-restore-all into a fresh cluster with a different bootstrap role"
-pg2=("${me[@]}" -e PGHOST=pg2 -e PGUSER=postgres -e "PGPASSWORD=$PG_PASSWORD" -v "$tmp/restore:/restore:ro")
+pg2=("${me[@]}" -e PGHOST=pg2 -e PGUSER=postgres -e "PGPASSWORD=$PG_PASSWORD" -v "$R:/restore:ro")
 dbb "${pg2[@]}" "$IMAGE" pg-restore-all /restore
 q() { dbb "${pg2[@]}" "$IMAGE" pg psql -X -A -t -v ON_ERROR_STOP=1 -d "$1" -c "$2" | tr -d '[:space:]'; }
 [ "$(q app 'SELECT count(*) FROM items')" = 1234 ] || fail "items rows"
@@ -266,8 +321,16 @@ f=$(dbb -v "$tmp/local:/backups:ro" "$IMAGE" ls /backups/new/daily | grep -v sha
 # The archive directory belongs to the image user, so this restore runs as that user too.
 dbb -v "$tmp/local:/backups:ro" -v "$tmp/age/identity-x25519:/run/secrets/age-identity:ro" -v "$tmp/restore2:/restore" \
 	"$IMAGE" restore "/backups/new/daily/$f"
-dbb -v "$tmp/data:/data:ro" -v "$tmp/restore2:/restore:ro" "$IMAGE" cmp /data/blob.bin /restore/files/data/blob.bin ||
+dbb -v "$tmp/data:/data:ro" -v "$tmp/restore2:/restore:ro" "$IMAGE" sh -c 'cmp /data/blob.bin /restore/*/files/data/blob.bin' ||
 	fail "local restore differs"
+
+step "the bucket budget counts only the copies still missing"
+used=$(dbb "$IMAGE" rclone --log-level ERROR size --json m:backups | sed -n 's/.*"bytes":\([0-9]*\).*/\1/p')
+size=$(requests | grep -o 'archive_bytes=[0-9]*' | tail -n 1 | cut -d= -f2)
+# This week's and month's copies exist, so only a daily copy is due: room for 1.5 archives suffices
+# (counting three copies would refuse it).
+dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e "BACKUP_BUCKET_MAX_BYTES=$((used + size * 3 / 2))" \
+	"$IMAGE" backup
 
 step "failure: fixed stage categories in the fail ping and the alert"
 if dbb -e BACKUP_NAME=itest "${common[@]}" -e BACKUP_TARGET=m:missing-bucket/itest "$IMAGE" backup; then
@@ -316,6 +379,13 @@ if dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e PGPASSWORD= -e PG
 	fail "an unreadable PGPASSWORD_FILE must fail"
 fi
 [ "$(requests | grep -c "/fail stage=config")" -gt "$before" ] || fail "unreadable _FILE not reported"
+# An unreadable optional webhook file must not silence Healthchecks.
+before=$(requests | grep -c "/fail stage=config" || true)
+if dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e ALERT_WEBHOOK_URL= -e ALERT_WEBHOOK_URL_FILE=/nonexistent \
+	"$IMAGE" backup; then
+	fail "an unreadable ALERT_WEBHOOK_URL_FILE must fail"
+fi
+[ "$(requests | grep -c "/fail stage=config")" -gt "$before" ] || fail "an unreadable webhook file silenced Healthchecks"
 if out=$(dbb_disk -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" "$IMAGE" backup); then
 	fail "staging outside a tmpfs must be refused"
 fi
@@ -351,6 +421,22 @@ done
 docker logs "$id-sched2" >>"$logs" 2>&1
 ! docker logs "$id-sched2" 2>&1 | grep 'running now' >/dev/null || fail "catch-up ran although today's backup exists"
 docker rm -f "$id-sched2" >/dev/null
+# A marker whose archive is gone does not count as today's backup.
+orphan=$(dbb "$IMAGE" rclone --log-level ERROR lsf --files-only m:backups/sched/daily/ | grep '\.tar\.zst\.age$')
+dbb "$IMAGE" rclone --log-level ERROR deletefile "m:backups/sched/daily/$orphan"
+docker run --name "$id-sched3" "${sched[@]}" "$IMAGE" >/dev/null
+for _ in $(seq 90); do
+	docker logs "$id-sched3" 2>&1 | grep 'next backup at' >/dev/null && break
+	sleep 1
+done
+docker logs "$id-sched3" >>"$logs" 2>&1
+docker logs "$id-sched3" 2>&1 | grep 'running now' >/dev/null || fail "an orphan marker suppressed the catch-up"
+docker rm -f "$id-sched3" >/dev/null
+
+step "only a 2xx response counts as delivered"
+redirect=$(dbb "$IMAGE" sh -c '. /usr/local/lib/db-backup/common.sh
+	if http_send http://hc:8080/redirect/x; then echo delivered; else echo refused; fi')
+[[ "$redirect" == *refused* ]] || fail "a redirect was treated as delivered"
 
 step "ping and webhook URLs never appear in process arguments"
 # The receiver holds /slow/ requests for 3 s; meanwhile every process's argv is snapshotted to a file
