@@ -2,11 +2,13 @@ name: Images
 
 # Builds the image of a release for linux/amd64 and linux/arm64 and pushes it to GHCR as
 # ghcr.io/<owner>/db-backup:<version> (and :latest for the newest release). Each architecture
-# builds on a native runner; a final job joins them into one multi-arch tag.
+# builds on a native runner; a merge job joins them into one multi-arch tag and attests its build
+# provenance, and a last job lists the image and its digest in the release notes.
 #
 # A release published by Release Please with its GitHub App token, or by hand, runs this through
 # the release event. Without the app, release.yml calls it directly, because a release created with
-# GITHUB_TOKEN starts no workflows. A manual run rebuilds the image of an existing tag.
+# GITHUB_TOKEN starts no workflows. A manual run rebuilds the image of an existing tag, or with
+# notes_only only rewrites the image section of its release notes, without building or tagging.
 on:
   release:
     types: [published]
@@ -22,6 +24,11 @@ on:
         description: Release tag to publish, for example v0.1.0
         required: true
         type: string
+      notes_only:
+        description: Only list the tag's existing image in its release notes; build and push nothing
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: images-${{ inputs.tag || github.event.release.tag_name }}
@@ -64,6 +71,7 @@ jobs:
 
   build:
     needs: prepare
+    if: ${{ !inputs.notes_only }}
     name: Build ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -193,3 +201,66 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
+
+  # GitHub does not attach container packages to a release, so this appends a "Container image"
+  # section to its notes once the image is published. The section sits between markers and is
+  # replaced on every run, so Release Please's notes stay as they are. The registry lookup is
+  # anonymous, which works because the package is public.
+  notes:
+    needs: [prepare, merge]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.merge.result == 'success' || (inputs.notes_only && needs.merge.result == 'skipped')) }}
+    name: Release notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      SOURCE: ${{ github.server_url }}/${{ github.repository }}
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          set -euo pipefail
+          start='<!-- db-backup-image:start -->'
+          end='<!-- db-backup-image:end -->'
+          repo=${IMAGE#ghcr.io/}
+          token=$(curl -fsS "https://ghcr.io/token?scope=repository:$repo:pull" | jq -r .token)
+          curl -fsS -o "$RUNNER_TEMP/index.json" \
+            -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json' \
+            "https://ghcr.io/v2/$repo/manifests/$VERSION"
+          # The digest of a manifest is the sha256 of its exact bytes.
+          digest="sha256:$(sha256sum "$RUNNER_TEMP/index.json" | cut -d' ' -f1)"
+          platforms=$(jq -r '[.manifests[].platform | select(.os != "unknown")
+            | "\(.os)/\(.architecture)"] | join(", ")' "$RUNNER_TEMP/index.json")
+          {
+            echo "$start"
+            echo '## Container image'
+            echo
+            echo '```text'
+            echo "$IMAGE:$VERSION@$digest"
+            echo '```'
+            echo
+            echo "Platforms: $platforms. [Package]($SOURCE/pkgs/container/db-backup) · [Check its build provenance]($SOURCE#image)"
+            echo "$end"
+          } > "$RUNNER_TEMP/image.md"
+
+          # Drop an earlier image section, then append the new one. A start marker without its end
+          # marker stops the job, so text after it is never dropped.
+          gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/body.md"
+          awk -v start="$start" -v end="$end" '
+            { sub(/\r$/, "") }
+            $0 == start { skip = 1; next }
+            skip { if ($0 == end) skip = 0; next }
+            { lines[++n] = $0 }
+            END {
+              if (skip) { print "image section has no end marker" > "/dev/stderr"; exit 1 }
+              while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+              for (i = 1; i <= n; i++) print lines[i]
+            }' "$RUNNER_TEMP/body.md" > "$RUNNER_TEMP/notes.md"
+          { echo; cat "$RUNNER_TEMP/image.md"; } >> "$RUNNER_TEMP/notes.md"
+          gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/image.md" >> "$GITHUB_STEP_SUMMARY"
