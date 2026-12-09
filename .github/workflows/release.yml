@@ -19,14 +19,9 @@ concurrency:
 permissions:
   contents: read
 
-# Self-hosted CI (temporary): with the repository variable CI_SELF_HOSTED=true on a private
-# repository, the jobs run on the owner's self-hosted runner (labels self-hosted, linux, x64,
-# docker; a WSL machine) and arm64 builds go through QEMU. Otherwise they run on GitHub-hosted
-# runners. Before this repository is made public, delete CI_SELF_HOSTED and remove the
-# self-hosted runner: fork pull requests must never reach a self-hosted machine.
 jobs:
   release-please:
-    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Only used by the GITHUB_TOKEN fallback; the app token carries its own permissions.
     permissions:

@@ -30,14 +30,9 @@ concurrency:
 permissions:
   contents: read
 
-# Self-hosted CI (temporary): with the repository variable CI_SELF_HOSTED=true on a private
-# repository, the jobs run on the owner's self-hosted runner (labels self-hosted, linux, x64,
-# docker; a WSL machine) and arm64 builds go through QEMU. Otherwise they run on GitHub-hosted
-# runners. Before this repository is made public, delete CI_SELF_HOSTED and remove the
-# self-hosted runner: fork pull requests must never reach a self-hosted machine.
 jobs:
   prepare:
-    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -57,7 +52,6 @@ jobs:
           fi
           # :latest follows the repository's latest release, so rebuilding an older tag or a
           # prerelease never moves it backwards.
-          # curl and python3 rather than gh and jq, which the self-hosted runner does not have.
           newest=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/latest" 2>/dev/null             | python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])' 2>/dev/null || true)
           latest=false
           if [ "$newest" = "$TAG" ]; then latest=true; fi
@@ -79,11 +73,11 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        # Self-hosted: both architectures on the x64 runner, arm64 through QEMU.
-        include: ${{ fromJSON(vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && '[
-          {"arch":"amd64","runner":["self-hosted","linux","x64","docker"]},
-          {"arch":"arm64","runner":["self-hosted","linux","x64","docker"],"qemu":true}
-          ]' || '[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]') }}
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     env:
       IMAGE: ${{ needs.prepare.outputs.image }}
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -108,11 +102,6 @@ jobs:
             echo "org.opencontainers.image.description=Encrypted PostgreSQL, Redis, file and S3 backups to S3-compatible storage"
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
-
-      - if: matrix.qemu
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          platforms: arm64
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
@@ -152,7 +141,7 @@ jobs:
   merge:
     needs: [prepare, build]
     name: Publish
-    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       attestations: write
