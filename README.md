@@ -68,7 +68,7 @@ These secrets also accept a `<NAME>_FILE` variant pointing to a mounted file: `P
 | `PG_GLOBALS` | `true` | Include roles, grants and tablespaces (`pg_dumpall --globals-only --no-role-passwords`). |
 | `PG_LOCK_TIMEOUT` | `5s` | `pg_dump --lock-wait-timeout`; a busy schema fails the attempt instead of blocking the app. |
 | `BACKUP_PATHS` | empty | Absolute paths (files or directories, mounted read-only) to include. Space-separated; paths with spaces are not supported. Copy only quiescent or crash-safe data. |
-| `BACKUP_S3_SOURCES` | empty | rclone `remote:bucket[/prefix]` sources to copy, e.g. `minio:app-uploads`. Each source is stored under its percent-encoded name (`s3/minio%3Aapp-uploads/`), with its object list and metadata in `s3/<name>.lsjson`. Objects are copied while the application runs, so they are not captured at the same instant as the databases. |
+| `BACKUP_S3_SOURCES` | empty | rclone `remote:bucket[/prefix]` sources to copy, e.g. `minio:app-uploads`. Each source gets its own percent-encoded folder (`s3/minio%3Aapp-uploads/`) holding `objects/` and `metadata.lsjson` (object list and metadata). Objects are copied while the application runs, so they are not captured at the same instant as the databases. |
 | `RCLONE_CONFIG_<REMOTE>_*` | | rclone remotes defined through the [environment](https://rclone.org/docs/#config-file), see below. |
 | `BACKUP_SCHEDULE` | `05:35` | Daily run time, `HH:MM` UTC, for the default `schedule` command. |
 | `BACKUP_CATCH_UP` | `true` | When the scheduler starts after today's time and the target has no verified daily archive of today, run at once. |
@@ -78,7 +78,7 @@ These secrets also accept a `<NAME>_FILE` variant pointing to a mounted file: `P
 | `BACKUP_ATTEMPT_TIMEOUT` | `3600` | Seconds one attempt may take; then its whole process group is stopped and the attempt fails with stage `timeout`. |
 | `BACKUP_MAX_BYTES` | `225000000` | Refuse to upload a larger archive (stage `size`). `0` disables. |
 | `BACKUP_WARN_BYTES` | `100000000` | Warn (log and webhook) above this archive size. `0` disables. |
-| `BACKUP_BUCKET_MAX_BYTES` | empty | Refuse to upload when the bytes stored under `BACKUP_TARGET` plus three copies of the new archive would exceed this (stage `budget`). |
+| `BACKUP_BUCKET_MAX_BYTES` | empty | Refuse to upload when the bytes stored under `BACKUP_TARGET` plus one copy of the new archive for each tier that still lacks its copy would exceed this (stage `budget`). A retry only counts what is still missing. |
 | `BACKUP_BUCKET_WARN_BYTES` | empty | Warn above this projected usage. |
 | `BACKUP_PRUNE` | `false` | Delete this name's old verified archives after a successful run. Prefer bucket lifecycle rules; with bucket locks, early deletes are rejected and the run fails at stage `prune`. |
 | `KEEP_DAILY`, `KEEP_WEEKLY`, `KEEP_MONTHLY` | `7`, `4`, `6` | Periods kept per tier when pruning. |
@@ -137,7 +137,7 @@ Losing the identity makes every archive unrecoverable.
 
 ## Archive layout
 
-`<target>[/<prefix>]/daily/<name>-<YYYYMMDDTHHMMSSZ>.tar.zst.age`, `weekly/<name>-<YYYY-Www>.tar.zst.age`, `monthly/<name>-<YYYY-MM>.tar.zst.age`, each with a `<archive>.sha256` marker written after a verified readback. Archives without a marker (an upload whose readback failed, or anything else) are never trusted: `restore latest`, period checks and pruning skip them. When a period key is taken by an object that does not verify (keys are immutable and may be locked), the copy goes to `<name>-<period>.r1.tar.zst.age`, then `.r2`, and so on.
+`<target>[/<prefix>]/daily/<name>-<YYYYMMDDTHHMMSSZ>.tar.zst.age`, `weekly/<name>-<YYYY-Www>.tar.zst.age`, `monthly/<name>-<YYYY-MM>.tar.zst.age`, each with a `<archive>.sha256` marker written after a verified readback. Archives without a marker (an upload whose readback failed, or anything else) are never trusted: `restore latest`, period checks and pruning skip them. Neither archives nor markers are ever overwritten (keys are immutable and may be locked): a retry reuses a marker that names the same archive, and when a key holds an object that does not verify, or a marker for another archive, the copy goes to `<name>-<period>.r1.tar.zst.age`, then `.r2`, and so on. A daily slot only counts as done (for the scheduler's catch-up) when both the archive and its marker exist.
 
 Inside an archive (after decryption):
 
@@ -148,13 +148,14 @@ postgres/DATABASES       dump file and hex-encoded database name, one per line
 postgres/<db>.dump       pg_dump -Fc (or %<hex>.dump for other names)
 postgres/globals.sql     roles and grants, without passwords
 files/<absolute path>    BACKUP_PATHS
-s3/SOURCES               folder and source, one per line
-s3/<encoded source>/     objects, with s3/<encoded source>.lsjson for their metadata
+s3/SOURCES                         folder and source, one per line
+s3/<encoded source>/objects/       the objects
+s3/<encoded source>/metadata.lsjson their list and metadata
 ```
 
 ## Monitoring
 
-- **Healthchecks.io**: create a check with a daily period and about two hours of grace, then set `HC_PING_URL`. Each run pings `/start`, then the plain URL with a one-line summary on success, or `/fail` with a fixed stage category (`config`, `postgres`, `pg_dump`, `pg_dumpall`, `paths`, `s3`, `manifest`, `encrypt`, `size`, `budget`, `upload`, `verify`, `prune`, `timeout`). A missed run (host down, container stopped) alerts through the grace period. Healthchecks can notify by email and through its native integrations.
+- **Healthchecks.io**: create a check with a daily period and about two hours of grace, then set `HC_PING_URL`. Each run pings `/start`, then the plain URL with a one-line summary on success (only a 2xx answer counts as delivered; redirects are not followed), or `/fail` with a fixed stage category (`config`, `postgres`, `pg_dump`, `pg_dumpall`, `paths`, `s3`, `manifest`, `encrypt`, `size`, `budget`, `upload`, `verify`, `prune`, `timeout`). A missed run (host down, container stopped) alerts through the grace period. Healthchecks can notify by email and through its native integrations.
 - **Webhook** (optional, off by default): `ALERT_WEBHOOK_URL` gets `{"event":"backup_failed"|"backup_warning","name":...,"stage":...,"detail":...,"time":...,"text":...,"content":...}`. `text` and `content` make it post directly to Slack-compatible and Discord webhooks.
 - The container is healthy while its scheduler runs (`db-backup healthcheck`). That shows the scheduler is alive, not that a backup succeeded; Healthchecks covers the latter.
 
@@ -174,9 +175,9 @@ docker run --rm --user "$(id -u):$(id -g)" --tmpfs /tmp:mode=1777 \
   ghcr.io/jonasbpa/db-backup:0.1.0@sha256:<digest> restore latest
 ```
 
-Instead of `latest` (the newest verified daily archive), name an archive (`daily/<name>-<time>.tar.zst.age`, `monthly/<name>-<YYYY-MM>.tar.zst.age`) or a mounted local file (`/backups/...`). `list` shows what is stored.
+`latest` takes the newest daily archive whose marker matches its contents: it tries archives with a marker newest first (and, within a period, the highest repair key first) and moves on when one does not match. Instead of `latest`, name an archive (`daily/<name>-<time>.tar.zst.age`, `monthly/<name>-<YYYY-MM>.tar.zst.age`) or a mounted local file (`/backups/...`). `list` shows what is stored.
 
-`restore` downloads the archive, checks it against its published marker, decrypts it into private staging, refuses absolute paths, `..` components, hard links and links leaving the archive, and verifies the exact file inventory, every checksum and every dump. Only then does it move the tree into `/restore`, which must be empty; on any failure the destination is left as it was. It never touches a database.
+`restore` downloads the archive, checks it against its published marker, decrypts it into private staging, refuses absolute paths, `..` components, hard links and links leaving the archive, and verifies the exact file inventory, every checksum and every dump. Only then does it publish the tree with a single rename as `/restore/<archive name>` (for example `/restore/app-20260101T053500Z`), so that folder is either absent or complete; other entries in `/restore` are left alone, and an existing folder of the same name is refused. It never touches a database.
 
 ### Load into a fresh cluster
 
@@ -184,7 +185,7 @@ Instead of `latest` (the newest verified daily archive), name an archive (`daily
 
 ```sh
 docker run --rm --network <net> -e PGHOST=<host> -e PGUSER=postgres -e PGPASSWORD=... \
-  -v "$PWD/restore:/restore:ro" ghcr.io/jonasbpa/db-backup:0.1.0@sha256:<digest> pg-restore-all /restore
+  -v "$PWD/restore:/restore:ro" ghcr.io/jonasbpa/db-backup:0.1.0@sha256:<digest> pg-restore-all /restore/<archive name>
 ```
 
 1. **Roles** from `globals.sql`, applied with `ON_ERROR_STOP`. Roles that already exist (such as the new cluster's bootstrap role) are not created again, and `GRANTED BY` is dropped, so the restoring role is recorded as grantor: PostgreSQL 16+ only accepts a grantor with ADMIN on the role, which the old bootstrap role lacks on a new cluster. Review `globals.sql` first. Role passwords are not in the backup: set them afterwards from your vault.
