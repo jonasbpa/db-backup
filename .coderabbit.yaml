@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  poem: false
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+    ignore_title_keywords:
+      - 'chore: release'
+  path_filters:
+    - '!CHANGELOG.md'
+    - '!.release-please-manifest.json'
+  path_instructions:
+    - path: 'src/**'
+      instructions: >-
+        Check immutable publication, complete backups, clean failure recovery and credential
+        handling. Verify shell behavior on BusyBox and when an operation is retried.

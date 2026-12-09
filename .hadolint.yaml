@@ -1,0 +1,4 @@
+# The base image is pinned by digest and Dependabot updates it; Alpine package versions change
+# within a release and pinning them breaks rebuilds.
+ignored:
+  - DL3018

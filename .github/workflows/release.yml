@@ -1,0 +1,85 @@
+name: Release
+
+# Release Please reads the conventional commits on main and keeps a release pull request open with
+# the next version and its CHANGELOG.md entry. Merging that pull request tags vX.Y.Z, creates the
+# GitHub Release and publishes the image (images.yml).
+#
+# Release Please acts with a GitHub App token (see README.md, "Releasing"). Events made with
+# GITHUB_TOKEN do not start other workflows, so with it the release pull request would never get
+# its CI run and the published release would never start images.yml.
+on:
+  push:
+    branches: [main]
+
+# One release run at a time; never cancel one halfway through tagging or publishing.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# Self-hosted CI (temporary): with the repository variable CI_SELF_HOSTED=true on a private
+# repository, the jobs run on the owner's self-hosted runner (labels self-hosted, linux, x64,
+# docker; a WSL machine) and arm64 builds go through QEMU. Otherwise they run on GitHub-hosted
+# runners. Before this repository is made public, delete CI_SELF_HOSTED and remove the
+# self-hosted runner: fork pull requests must never reach a self-hosted machine.
+jobs:
+  release-please:
+    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    # Only used by the GITHUB_TOKEN fallback; the app token carries its own permissions.
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      app_token: ${{ steps.app.outputs.configured }}
+    steps:
+      - id: app
+        env:
+          APP_ID: ${{ vars.RELEASE_APP_ID }}
+          HAS_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [ -n "$APP_ID" ] && [ "$HAS_KEY" = true ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=Release app not configured::RELEASE_APP_ID or RELEASE_APP_PRIVATE_KEY is missing, so Release Please falls back to GITHUB_TOKEN. CI will not run on the release pull request, and the image is built through a direct call instead of the release event. See README.md."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - id: token
+        if: steps.app.outputs.configured == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          # Accepts the app's numeric ID or its client ID.
+          client-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+
+      - id: release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.token.outputs.token || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  # With the app token, the published release starts images.yml through its release event. A
+  # release created with GITHUB_TOKEN starts nothing, so the fallback calls the image workflow
+  # directly. Never both, or the image would be built twice.
+  images:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.app_token != 'true'
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+      packages: write
+    uses: ./.github/workflows/images.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
