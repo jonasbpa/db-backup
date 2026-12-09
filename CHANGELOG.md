@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/jonasbpa/db-backup/compare/v0.1.0...v0.1.1) (2026-12-09)
+
+
+### Documentation
+
+* align the README, community files and repository config ([#5](https://github.com/jonasbpa/db-backup/issues/5)) ([eda6e88](https://github.com/jonasbpa/db-backup/commit/eda6e880ef45bc1e95e3da412d418bf439a56b94))
+
 ## 0.1.0 (2026-12-09)
 
 
