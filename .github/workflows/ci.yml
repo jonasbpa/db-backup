@@ -32,7 +32,7 @@ jobs:
         run: >-
           docker run --rm -v "$PWD:/mnt:ro" -w /mnt
           koalaman/shellcheck@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
-          src/backup.sh src/capture.sh src/common.sh src/entrypoint.sh src/pg-restore-all.sh src/restore.sh
+          src/backup.sh src/capture.sh src/common.sh src/entrypoint.sh src/pg-restore-all.sh src/pg-restore-db.sh src/restore.sh
           tests/integration.sh tests/regressions.sh
 
       - name: hadolint
@@ -86,5 +86,5 @@ jobs:
       - name: Tool versions
         run: docker run --rm db-backup:test version
 
-      - name: Integration test (PostgreSQL 16, MinIO)
+      - name: Integration test (PostgreSQL 16, MinIO, Redis)
         run: IMAGE=db-backup:test bash tests/integration.sh

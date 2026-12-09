@@ -20,6 +20,10 @@ umask 077
 ref=${1:-}
 dest=${2:-/restore}
 identity=${AGE_IDENTITY_FILE:-/run/secrets/age-identity}
+expected=${RESTORE_EXPECTED_SHA256:-}
+if [ -n "$expected" ] && ! printf '%s\n' "$expected" | grep -Eq '^[a-f0-9]{64}$'; then
+	die "RESTORE_EXPECTED_SHA256 must be a lowercase SHA-256 digest"
+fi
 
 [ -n "$ref" ] || die "usage: restore <latest|archive> [dest]"
 [ -r "$identity" ] || die "age identity not readable at $identity (mount it read-only, or set AGE_IDENTITY_FILE)"
@@ -82,6 +86,11 @@ for candidate do
 	fi
 	sha=$(sha256sum "$work/archive" | awk '{print $1}')
 	log "archive sha256 $sha"
+	if [ -n "$expected" ] && [ "$expected" != "$sha" ]; then
+		[ "$require_marker" = yes ] || die "archive does not match RESTORE_EXPECTED_SHA256"
+		log "warning: $candidate does not match RESTORE_EXPECTED_SHA256"
+		continue
+	fi
 	# The marker written when the archive was published, when there is one.
 	if rclone_q cat "$src.sha256" >"$work/marker" 2>/dev/null && [ -s "$work/marker" ]; then
 		if [ "$(awk '{print $1}' "$work/marker")" = "$sha" ]; then
@@ -98,7 +107,7 @@ for candidate do
 	chosen=$candidate
 	break
 done
-[ -n "$chosen" ] || die "no archive matched its published checksum"
+[ -n "$chosen" ] || die "no archive matched its published checksum${expected:+ and RESTORE_EXPECTED_SHA256}"
 
 log "decrypting"
 mkdir "$work/tree"
@@ -139,6 +148,10 @@ for dump in "$work/tree"/postgres/*.dump; do
 	[ -e "$dump" ] || continue
 	"$(newest_pg_bin)/pg_restore" --list "$dump" >/dev/null || die "$(basename "$dump") is not a readable dump"
 done
+
+if [ -f "$work/tree/redis/dump.rdb" ]; then
+	redis-check-rdb "$work/tree/redis/dump.rdb" >/dev/null 2>&1 || die "the Redis snapshot does not validate"
+fi
 
 # Publish: copy into a hidden sibling on the destination's file system, then rename it into place
 # in one step, so <dest>/<name> is either absent or complete.

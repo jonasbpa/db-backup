@@ -29,7 +29,15 @@ if ! load_file_var ALERT_WEBHOOK_URL; then
 	monitoring_error="${monitoring_error:+$monitoring_error; }ALERT_WEBHOOK_URL_FILE is not readable"
 fi
 [ -z "$monitoring_error" ] || config_error "$monitoring_error"
-load_file_var PGPASSWORD || config_error "PGPASSWORD_FILE is not readable"
+if [ -n "${BACKUP_PGUSER:-}" ]; then
+	load_file_var BACKUP_PGPASSWORD || config_error "BACKUP_PGPASSWORD_FILE is not readable"
+	export PGUSER="$BACKUP_PGUSER" PGPASSWORD="${BACKUP_PGPASSWORD:-}"
+else
+	load_file_var PGPASSWORD || config_error "PGPASSWORD_FILE is not readable"
+fi
+if is_true "${BACKUP_REDIS_RDB:-false}"; then
+	load_file_var REDISCLI_AUTH || config_error "REDISCLI_AUTH_FILE is not readable"
+fi
 load_file_var AGE_RECIPIENTS || config_error "AGE_RECIPIENTS_FILE is not readable"
 
 # Plaintext dumps must stay in memory: a writable container layer keeps them on disk.
@@ -58,7 +66,7 @@ elif [ -z "${AGE_RECIPIENTS:-}" ]; then
 	config_error "AGE_RECIPIENTS or AGE_RECIPIENTS_FILE is required"
 fi
 v=
-for n in BACKUP_ATTEMPTS BACKUP_RETRY_DELAY BACKUP_ATTEMPT_TIMEOUT KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY \
+for n in BACKUP_ATTEMPTS BACKUP_RETRY_DELAY BACKUP_ATTEMPT_TIMEOUT BACKUP_MAX_RUNTIME KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY \
 	ZSTD_LEVEL BACKUP_MAX_BYTES BACKUP_WARN_BYTES PGCONNECT_TIMEOUT; do
 	eval "v=\${$n:-1}"
 	is_uint "$v" || config_error "$n must be a whole number"
@@ -67,16 +75,18 @@ for n in BACKUP_BUCKET_MAX_BYTES BACKUP_BUCKET_WARN_BYTES; do
 	eval "v=\${$n:-}"
 	[ -z "$v" ] || is_uint "$v" || config_error "$n must be a whole number"
 done
-for n in BACKUP_ATTEMPTS BACKUP_ATTEMPT_TIMEOUT KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY; do
+for n in BACKUP_ATTEMPTS BACKUP_ATTEMPT_TIMEOUT BACKUP_MAX_RUNTIME KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY; do
 	eval "v=\${$n:-1}"
 	[ "$v" -ge 1 ] || config_error "$n must be at least 1"
 done
 # A server that never answers must not hang the run.
 export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-30}"
+[ "$PGCONNECT_TIMEOUT" -ge 1 ] || config_error "PGCONNECT_TIMEOUT must be at least 1"
+if [ "${1:-}" != --bounded ]; then
+	exec timeout -s TERM -k 40 "${BACKUP_MAX_RUNTIME:-3600}" sh "$LIB_DIR/backup.sh" --bounded
+fi
 
-# Held for the whole run (capture, upload, verification and prune). The default lock lives in this
-# container's staging directory; containers that must not overlap share BACKUP_LOCK_FILE on a
-# common volume, or run the manual backup with "docker exec" in the scheduler's container.
+# Local lock protects staging. The PostgreSQL session lock below also covers other containers.
 exec 9>"$LOCK_FILE" || config_error "cannot open the lock file"
 flock -n 9 || {
 	log "error: another backup is already running"
@@ -91,6 +101,72 @@ export RUN_ID
 attempts=${BACKUP_ATTEMPTS:-3}
 delay=${BACKUP_RETRY_DELAY:-300}
 limit=${BACKUP_ATTEMPT_TIMEOUT:-3600}
+pid=
+lock_pid=
+lock_dir=
+retry_pid=
+unset PG_LOCK_BACKEND
+# shellcheck disable=SC2329 # invoked by the EXIT trap
+cleanup() {
+	if [ -n "$retry_pid" ]; then
+		kill "$retry_pid" 2>/dev/null || true
+		wait "$retry_pid" 2>/dev/null || true
+	fi
+	if [ -n "$lock_pid" ]; then
+		kill "$lock_pid" 2>/dev/null || true
+		wait "$lock_pid" 2>/dev/null || true
+	fi
+	[ -z "$lock_dir" ] || rm -rf "$lock_dir"
+}
+trap cleanup EXIT
+
+stop_attempt() {
+	[ -n "$pid" ] || return 0
+	kill -TERM -- "-$pid" 2>/dev/null || true
+	for _ in 1 2 3 4 5; do
+		kill -0 -- "-$pid" 2>/dev/null || break
+		sleep 1
+	done
+	kill -KILL -- "-$pid" 2>/dev/null || true
+	wait "$pid" 2>/dev/null || true
+	rm -rf "$STAGING"/run.*
+	pid=
+}
+
+# shellcheck disable=SC2329 # invoked by the TERM and INT traps
+abort_run() {
+	trap '' TERM INT
+	stop_attempt
+	rm -rf "$OUTBOX"
+	log "error: backup stopped (BACKUP_MAX_RUNTIME or shutdown)"
+	hc_ping fail "stage=timeout"
+	alert_failure timeout "backup stopped before completion"
+	exit 1
+}
+trap abort_run TERM INT
+
+if [ -n "${PGHOST:-}" ] && [ "${PG_DATABASES:-auto}" != none ]; then
+	lock_dir=$(mktemp -d "$STAGING/pg-lock.XXXXXX")
+	mkfifo "$lock_dir/input"
+	PGAPPNAME="db-backup:$RUN_ID" "$(newest_pg_bin)/psql" -XAtqw -v ON_ERROR_STOP=1 \
+		-d "${PGDATABASE:-postgres}" -v lock_name="$BACKUP_NAME" -v lock_prefix="${BACKUP_PREFIX:-}" \
+		<"$lock_dir/input" >"$lock_dir/result" &
+	lock_pid=$!
+	exec 8>"$lock_dir/input"
+	printf '%s\n' "SELECT pg_try_advisory_lock(hashtext('db-backup:' || :'lock_name'), hashtext(rtrim(:'lock_prefix', '/'))), pg_backend_pid();" >&8
+	while [ ! -s "$lock_dir/result" ] && kill -0 "$lock_pid" 2>/dev/null; do
+		sleep 0.1 &
+		wait $!
+	done
+	if ! IFS='|' read -r held PG_LOCK_BACKEND <"$lock_dir/result"; then
+		log "error: cannot acquire the PostgreSQL backup lock"
+		hc_ping fail "stage=lock"
+		alert_failure lock "cannot acquire the PostgreSQL backup lock"
+		exit 1
+	fi
+	[ "$held" = t ] || { log "error: another backup holds the PostgreSQL advisory lock"; exit 3; }
+	export PG_LOCK_BACKEND
+fi
 
 log "backup ${BACKUP_NAME} started"
 hc_ping start
@@ -98,24 +174,28 @@ hc_ping start
 # attempt: runs capture.sh in its own process group and kills the whole group at the deadline.
 attempt() {
 	printf 'start' >"$STATE_DIR/stage"
-	setsid sh "$LIB_DIR/capture.sh" &
+	setsid sh "$LIB_DIR/capture.sh" 8>&- &
 	pid=$!
 	deadline=$(($(date -u +%s) + limit))
 	while kill -0 "$pid" 2>/dev/null; do
 		if [ "$(date -u +%s)" -ge "$deadline" ]; then
 			log "error: attempt exceeded BACKUP_ATTEMPT_TIMEOUT (${limit}s); stopping it"
-			kill -TERM -- "-$pid" 2>/dev/null || true
-			sleep 10
-			kill -KILL -- "-$pid" 2>/dev/null || true
-			wait "$pid" 2>/dev/null || true
-			rm -rf "$STAGING"/run.*
+			stop_attempt
 			printf 'timeout' >"$STATE_DIR/stage"
 			return 1
 		fi
-		sleep 2 &
+		if [ -n "$lock_pid" ] && ! kill -0 "$lock_pid" 2>/dev/null; then
+			stop_attempt
+			printf 'lock' >"$STATE_DIR/stage"
+			return 1
+		fi
+		sleep 1 &
 		wait $! || true
 	done
-	wait "$pid"
+	local rc=0
+	wait "$pid" || rc=$?
+	pid=
+	return "$rc"
 }
 
 n=1
@@ -130,11 +210,14 @@ while :; do
 		exit 0
 	fi
 	failed_stage=$(cat "$STATE_DIR/stage")
-	if [ "$n" -ge "$attempts" ]; then
+	if [ "$n" -ge "$attempts" ] || [ "$failed_stage" = lock ]; then
 		break
 	fi
 	log "attempt $n failed at stage $failed_stage; retrying in ${delay}s"
-	sleep "$delay"
+	sleep "$delay" 8>&- 9>&- &
+	retry_pid=$!
+	wait "$retry_pid"
+	retry_pid=
 	delay=$((delay * 2))
 	n=$((n + 1))
 done

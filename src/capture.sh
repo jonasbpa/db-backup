@@ -26,6 +26,13 @@ stage() {
 	log "stage: $1"
 }
 
+check_lock() {
+	if ! require_pg_lock; then
+		stage lock
+		die "the PostgreSQL backup lock was lost"
+	fi
+}
+
 started=$(date -u +%s)
 work=$(mktemp -d "$STAGING/run.XXXXXX")
 # Plaintext never outlives the attempt; TERM from the watchdog also runs the cleanup.
@@ -34,6 +41,38 @@ trap 'exit 143' TERM INT
 rm -f "$STATE_DIR/summary"
 
 # --- 1. Capture and encrypt ---------------------------------------------------------------------
+
+dump_database() {
+	local dump=$1 catalog_pid snapshot
+	mkfifo "$work/catalog-in"
+	"$bin/psql" -XAtqw -v ON_ERROR_STOP=1 -d "$conninfo" \
+		<"$work/catalog-in" >"$work/catalog-out" &
+	catalog_pid=$!
+	exec 7>"$work/catalog-in"
+	cat >&7 <<'SQL'
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT pg_export_snapshot();
+SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind = 'r' AND c.relpersistence <> 't'
+  AND n.nspname <> 'information_schema' AND left(n.nspname, 3) <> 'pg_'
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d
+    WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e');
+SELECT 'ready';
+SQL
+	while ! grep -qx ready "$work/catalog-out" && kill -0 "$catalog_pid" 2>/dev/null; do sleep 0.1; done
+	grep -qx ready "$work/catalog-out" || die "cannot read the catalog for $(basename "$dump")"
+	IFS= read -r snapshot <"$work/catalog-out"
+	"$bin/pg_dump" -Fc --lock-wait-timeout="${PG_LOCK_TIMEOUT:-5s}" --no-password \
+		--snapshot="$snapshot" -d "$conninfo" -f "$dump"
+	exec 7>&-
+	wait "$catalog_pid"
+	sed '1d; $d' "$work/catalog-out" | LC_ALL=C sort -u >"$work/catalog"
+	"$bin/pg_restore" --list "$dump" | awk '$4 == "TABLE" && $5 == "DATA" {print $3}' |
+		LC_ALL=C sort -u >"$work/dumped"
+	LC_ALL=C comm -23 "$work/catalog" "$work/dumped" >"$work/missing"
+	[ ! -s "$work/missing" ] || die "dump is missing table data for $(wc -l <"$work/missing") catalog table(s)"
+	rm -f "$work/catalog-in"
+}
 
 capture() {
 	stamp=$(date -u +%Y%m%dT%H%M%SZ)
@@ -94,9 +133,7 @@ SQL
 			)
 			[ -n "$file" ] || die "a database disappeared during the backup"
 			stage "pg_dump:$file"
-			"$bin/pg_dump" -Fc --lock-wait-timeout="${PG_LOCK_TIMEOUT:-5s}" --no-password \
-				-d "$conninfo" -f "$payload/postgres/$file"
-			"$bin/pg_restore" --list "$payload/postgres/$file" >/dev/null
+			dump_database "$payload/postgres/$file"
 			printf '%s\t%s\n' "$file" "$hex" >>"$payload/postgres/DATABASES"
 			db_count=$((db_count + 1))
 		done <"$work/dbs"
@@ -155,8 +192,17 @@ SQL
 		done
 	fi
 
+	redis_included=false
+	if is_true "${BACKUP_REDIS_RDB:-false}"; then
+		stage redis
+		mkdir -p "$payload/redis"
+		redis-cli -h "${BACKUP_REDIS_HOST:-redis}" -p "${BACKUP_REDIS_PORT:-6379}" \
+			--rdb "$payload/redis/dump.rdb" >/dev/null 2>&1 || die "could not fetch a Redis snapshot"
+		redis-check-rdb "$payload/redis/dump.rdb" >/dev/null 2>&1 || die "the Redis snapshot does not validate"
+		redis_included=true
+	fi
 	[ "$db_count" -gt 0 ] || [ -n "${BACKUP_PATHS:-}" ] || [ -n "${BACKUP_S3_SOURCES:-}" ] ||
-		die "nothing to back up"
+		[ "$redis_included" = true ] || die "nothing to back up"
 
 	stage manifest
 	{
@@ -170,6 +216,7 @@ SQL
 		echo "paths: ${BACKUP_PATHS:-}"
 		echo "file_count: $file_count"
 		echo "object_count: $object_count"
+		echo "redis_rdb: $redis_included"
 	} >"$payload/MANIFEST"
 	(cd "$payload" && find . -type f ! -path ./SHA256SUMS -exec sha256sum {} + | sort -k 2 >SHA256SUMS)
 	(cd "$payload" && sha256sum -c -s SHA256SUMS) || die "manifest checksums do not verify"
@@ -290,13 +337,17 @@ publish_tier() {
 	read -r key upload mark <"$work/$tier.plan"
 	if [ "$upload" = yes ]; then
 		stage "upload:$tier"
+		check_lock
 		rclone_q copyto --immutable "$archive" "$target/$tier/$key"
 		stage "verify:$tier"
 		[ "$(readback "$tier/$key")" = "$sha" ] || die "uploaded $tier/$key does not match the local archive"
 	elif [ "$mark" = yes ]; then
 		stage "verify:$tier"
 	fi
-	[ "$mark" = no ] || marker "$key" | rclone_q rcat "$target/$tier/$key.sha256"
+	if [ "$mark" = yes ]; then
+		check_lock
+		marker "$key" | rclone_q rcat "$target/$tier/$key.sha256"
+	fi
 	log "verified $tier/$key"
 	uploaded="$uploaded $tier/$key"
 }
@@ -364,8 +415,10 @@ if is_true "${BACKUP_PRUNE:-false}"; then
 		tail -n +$((keep + 1)) "$work/periods" | while read -r period; do
 			printf '%s\n' "$list" | { grep -E "$re" || true; } | while read -r f; do
 				[ "${f%%.*}" = "$period" ] || continue
+				check_lock
 				rclone_q deletefile "$target/$tier/$f"
 				if printf '%s\n' "$list" | grep -Fx "$f.sha256" >/dev/null; then
+					check_lock
 					rclone_q deletefile "$target/$tier/$f.sha256"
 				fi
 				log "pruned $tier/$f"
@@ -379,4 +432,5 @@ elapsed=$(($(date -u +%s) - started))
 printf 'ok name=%s archive_bytes=%s payload_bytes=%s sha256=%s databases=%s files=%s objects=%s copies=%s seconds=%s\n' \
 	"$BACKUP_NAME" "$bytes" "$plain_bytes" "$sha" "$db_count" "$file_count" "$object_count" \
 	"$(printf '%s' "$uploaded" | sed 's/^ //; s/ /,/g')" "$elapsed" >"$STATE_DIR/summary"
+check_lock
 stage finished

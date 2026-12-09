@@ -141,6 +141,20 @@ pg_server_major() {
 	printf '%s' $((_num / 10000))
 }
 
+# A second connection checks that the original lock holder still owns its session lock.
+require_pg_lock() {
+	[ -n "${PG_LOCK_BACKEND:-}" ] || return 0
+	local holder
+	holder=$("$(newest_pg_bin)/psql" -XAtqw -v ON_ERROR_STOP=1 -d "${PGDATABASE:-postgres}" \
+		-v lock_pid="$PG_LOCK_BACKEND" -v run_id="$RUN_ID" <<'SQL'
+SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+WHERE l.locktype = 'advisory' AND l.granted AND l.pid = :'lock_pid'::integer
+AND a.application_name = 'db-backup:' || :'run_id');
+SQL
+	) || return 1
+	[ "$holder" = t ]
+}
+
 # --- Monitoring ---------------------------------------------------------------------------------
 
 # Quotes a value for a curl config file (backslash and double quote escaped, control characters

@@ -38,17 +38,37 @@ trap 'rm -rf "$work"' EXIT
 
 if [ -f "$dir/postgres/globals.sql" ]; then
 	log "applying roles and memberships"
-	psql -c "SELECT 'CREATE ROLE ' || quote_ident(rolname) || ';' FROM pg_roles" >"$work/existing"
-	grep -vxF -f "$work/existing" "$dir/postgres/globals.sql" |
-		sed -E 's/^(GRANT .*) GRANTED BY [^;]+;$/\1;/' >"$work/globals.sql"
-	psql -f "$work/globals.sql" >/dev/null
+	psql -c "SELECT quote_ident(rolname) FROM pg_roles" >"$work/existing"
+	awk '
+		FNR == NR { existing[$0] = 1; next }
+		/^CREATE ROLE / {
+			name = substr($0, 13, length($0) - 13)
+			if (name in existing) next
+		}
+		/^ALTER ROLE / {
+			name = substr($0, 12)
+			if (name ~ /^"/) {
+				match(name, /^"([^"]|"")*"/)
+				name = substr(name, 1, RLENGTH)
+			} else sub(/ .*/, "", name)
+			if (name in existing) next
+		}
+		/^(CREATE|ALTER|COMMENT ON) TABLESPACE / || /^(GRANT|REVOKE|SECURITY LABEL) .* ON TABLESPACE / {
+			print "tablespace" > "/dev/stderr"
+			next
+		}
+		/^GRANT / { sub(/ GRANTED BY ("([^"]|"")*"|[^ ;]+);$/, ";") }
+		{ print }
+	' "$work/existing" "$dir/postgres/globals.sql" >"$work/globals.sql" 2>"$work/globals-skipped"
+	if [ -s "$work/globals-skipped" ]; then log "warning: tablespaces are left to the destination cluster"; fi
+	psql --single-transaction -f "$work/globals.sql" >/dev/null
 fi
 
 while IFS="$(printf '\t')" read -r file _hex; do
 	[ "$file" = postgres.dump ] || continue
 	if [ "$maint" = postgres ]; then
 		log "restoring the maintenance database"
-		"$bin/pg_restore" --exit-on-error --no-password -d postgres "$dir/postgres/$file"
+		"$bin/pg_restore" --exit-on-error --no-tablespaces --no-password -d postgres "$dir/postgres/$file"
 	fi
 done <"$dir/postgres/DATABASES"
 
@@ -56,7 +76,7 @@ count=0
 while IFS="$(printf '\t')" read -r file _hex; do
 	[ "$file" != postgres.dump ] || continue
 	log "restoring $file"
-	"$bin/pg_restore" --create --exit-on-error --no-password -d "$maint" "$dir/postgres/$file"
+	"$bin/pg_restore" --create --exit-on-error --no-tablespaces --no-password -d "$maint" "$dir/postgres/$file"
 	count=$((count + 1))
 done <"$dir/postgres/DATABASES"
 

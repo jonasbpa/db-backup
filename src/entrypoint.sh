@@ -6,6 +6,7 @@
 #   backup           run one backup now and exit
 #   restore ...      download, decrypt, verify and unpack an archive (restore.sh)
 #   pg-restore-all [dir]  load a restored archive into a fresh cluster (pg-restore-all.sh)
+#   pg-restore-db ...     restore a database beside the existing one (pg-restore-db.sh)
 #   list [tier]      list archives under BACKUP_TARGET (and BACKUP_PREFIX)
 #   pg <tool> ...    run psql, pg_restore, ... matching the server named by the PG* environment
 #   healthcheck      exit 0 while the scheduler is alive
@@ -20,32 +21,72 @@ heartbeat() { touch "$HEARTBEAT"; }
 schedule() {
 	when=${BACKUP_SCHEDULE:-05:35}
 	case "$when" in
-	[0-2][0-9]:[0-5][0-9]) ;;
-	*) die "BACKUP_SCHEDULE must be HH:MM (UTC), got: $when" ;;
+	,* | *, | *,,* | *[!0-9:,]*) die "BACKUP_SCHEDULE requires comma-separated HH:MM slots (UTC)" ;;
 	esac
-	[ "${when%%:*}" -le 23 ] || die "BACKUP_SCHEDULE hour must be 00-23"
+	slots=
+	for slot in $(printf '%s' "$when" | tr ',' ' '); do
+		case "$slot" in
+		[0-2][0-9]:[0-5][0-9]) ;;
+		*) die "BACKUP_SCHEDULE requires comma-separated HH:MM slots (UTC)" ;;
+		esac
+		hour=${slot%:*}
+		minute=${slot#*:}
+		[ "$hour" -le 23 ] || die "BACKUP_SCHEDULE hour must be 00-23"
+		slots="$slots $((${hour#0} * 3600 + ${minute#0} * 60))"
+	done
+	[ -n "$slots" ] || die "BACKUP_SCHEDULE is empty"
+
+	find_slots() {
+		local now=$1 midnight slot at before after
+		midnight=$((now - now % 86400))
+		previous=0
+		next=$((now + 86401))
+		for slot in $slots; do
+			at=$((midnight + slot))
+			before=$at
+			after=$at
+			[ "$before" -le "$now" ] || before=$((before - 86400))
+			[ "$after" -gt "$now" ] || after=$((after + 86400))
+			[ "$before" -le "$previous" ] || previous=$before
+			[ "$after" -ge "$next" ] || next=$after
+		done
+	}
 
 	mkdir -p "$STATE_DIR"
 	chmod 700 "$STAGING" "$STATE_DIR"
 	child=
-	trap 'log "stopping"; [ -n "$child" ] && kill "$child" 2>/dev/null; exit 143' TERM INT
+	trap 'log "stopping"; if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; wait "$child" || true; fi; exit 143' TERM INT
 
-	# True when today's slot has passed and the target holds no verified daily archive of today
-	# (a restart after the scheduled time, for example). An unreachable target counts as missed.
-	missed_today() {
-		today=$(date -u +%Y%m%d)
-		slot=$(date -u -D '%Y-%m-%d %H:%M' -d "$(date -u +%Y-%m-%d) $when" +%s)
-		[ "$(date -u +%s)" -ge "$slot" ] || return 1
-		[ -n "${BACKUP_TARGET:-}" ] && [ -n "${BACKUP_NAME:-}" ] || return 0
-		list=$(rclone_q lsf --files-only "$(target_path daily)/" 2>/dev/null) || return 0
-		# Today counts as done only when an archive and its marker are both there.
-		for marker in $(printf '%s\n' "$list" |
-			{ grep -E "^${BACKUP_NAME}-${today}T[0-9]{6}Z(\.r[0-9]+)?\.tar\.zst\.age\.sha256\$" || true; }); do
-			if printf '%s\n' "$list" | grep -Fx "${marker%.sha256}" >/dev/null; then
-				return 1
-			fi
+	verified_tier() {
+		local tier=$1 first=$2 last=$3 root candidates file period want have
+		root=$(target_path "$tier")
+		candidates=$(rclone_q lsf --files-only "$root/" 2>/dev/null |
+			verified_candidates "$BACKUP_NAME" "$tier") || return 1
+		for file in $candidates; do
+			period=${file#"$BACKUP_NAME"-}
+			period=${period%%.*}
+			[ "$period" = "$first" ] || [ "$period" \> "$first" ] || continue
+			[ "$period" = "$last" ] || [ "$period" \< "$last" ] || continue
+			want=$(rclone_q cat "$root/$file.sha256" 2>/dev/null | awk '{print $1}') || continue
+			printf '%s\n' "$want" | grep -Eq '^[a-f0-9]{64}$' || continue
+			have=$(rclone_q cat "$root/$file" 2>/dev/null | sha256sum | awk '{print $1}') || continue
+			[ "$have" != "$want" ] || return 0
 		done
-		return 0
+		return 1
+	}
+
+	caught_up() {
+		[ -n "${BACKUP_TARGET:-}" ] && [ -n "${BACKUP_NAME:-}" ] || return 1
+		local now=$1 begin end week month
+		find_slots "$now"
+		begin=$(date -u -d "@$previous" +%Y%m%dT%H%M%SZ)
+		end=$(date -u -d "@$now" +%Y%m%dT%H%M%SZ)
+		# A catch-up run writes retention copies for the date on which it runs.
+		week=$(date -u -d "@$now" +%G-W%V)
+		month=$(date -u -d "@$now" +%Y-%m)
+		verified_tier daily "$begin" "$end" &&
+			verified_tier weekly "$week" "$week" &&
+			verified_tier monthly "$month" "$month"
 	}
 
 	run() {
@@ -62,17 +103,16 @@ schedule() {
 	}
 
 	heartbeat
-	log "scheduler started; daily backup at $when UTC"
+	log "scheduler started; backup slots at $when UTC"
 	if is_true "${BACKUP_RUN_ON_START:-false}"; then
 		run
-	elif is_true "${BACKUP_CATCH_UP:-true}" && missed_today; then
-		log "today's backup time has passed without a verified daily archive; running now"
+	elif is_true "${BACKUP_CATCH_UP:-true}" && ! caught_up "$(date -u +%s)"; then
+		log "a scheduled backup slot or retention tier is missing a verified archive; running now"
 		run
 	fi
 	while :; do
 		now=$(date -u +%s)
-		next=$(date -u -D '%Y-%m-%d %H:%M' -d "$(date -u +%Y-%m-%d) $when" +%s)
-		[ "$next" -gt "$now" ] || next=$((next + 86400))
+		find_slots "$now"
 		log "next backup at $(date -u -d "@$next" +%Y-%m-%dT%H:%M:%SZ)"
 		while [ "$now" -lt "$next" ]; do
 			heartbeat
@@ -93,6 +133,7 @@ schedule) schedule ;;
 backup) exec sh "$LIB_DIR/backup.sh" ;;
 restore) exec sh "$LIB_DIR/restore.sh" "$@" ;;
 pg-restore-all) exec sh "$LIB_DIR/pg-restore-all.sh" "$@" ;;
+pg-restore-db) exec sh "$LIB_DIR/pg-restore-db.sh" "$@" ;;
 list)
 	[ -n "${BACKUP_TARGET:-}" ] || die "BACKUP_TARGET is required"
 	exec rclone --log-level ERROR lsl "$(target_path "${1:-}")"

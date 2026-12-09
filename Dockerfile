@@ -33,6 +33,7 @@ RUN apk add --no-cache \
 		postgresql16-client \
 		postgresql18-client \
 		rclone \
+		redis \
 		zstd \
 	&& addgroup -S -g 10001 backup \
 	&& adduser -S -D -H -u 10001 -G backup -h /nonexistent backup \

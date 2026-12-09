@@ -20,6 +20,7 @@ set -Eeuo pipefail
 IMAGE=${IMAGE:-db-backup:test}
 PG_IMAGE=postgres:16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
 MINIO_IMAGE=pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+REDIS_IMAGE=redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
 RECEIVER_IMAGE=python:3.13-alpine@sha256:758d04216452bb905dc25d2c34792b88c111eb4306b754a4cabb655293fca8a5
 
 id=dbb-$$
@@ -31,7 +32,7 @@ MINIO_SECRET=minio-secret-$RANDOM$RANDOM
 HC_TOKEN=hc-token-$RANDOM$RANDOM
 
 cleanup() {
-	docker rm -f "$id-pg" "$id-pg2" "$id-minio" "$id-hc" "$id-sched" "$id-sched2" "$id-sched3" >/dev/null 2>&1 || true
+	docker rm -f "$id-pg" "$id-pg2" "$id-minio" "$id-hc" "$id-sched" "$id-sched2" "$id-sched3" "$id-sched4" "$id-redis" >/dev/null 2>&1 || true
 	docker network rm "$net" >/dev/null 2>&1 || true
 	rm -rf "$tmp" 2>/dev/null || { docker run --rm --user 0 -v "$tmp:/t" --entrypoint sh "$IMAGE" -c 'rm -rf /t/*' && rm -rf "$tmp"; } || true
 }
@@ -75,8 +76,8 @@ for regression in marker repair-budget marker-budget latest spaces concurrent; d
 		"$IMAGE" sh /regressions.sh "$regression"
 done
 
-step "start PostgreSQL 16 (two clusters), MinIO and the ping receiver"
-for image in "$PG_IMAGE" "$MINIO_IMAGE" "$RECEIVER_IMAGE"; do docker pull -q "$image" >/dev/null; done
+step "start PostgreSQL 16 (two clusters), MinIO, Redis and the ping receiver"
+for image in "$PG_IMAGE" "$MINIO_IMAGE" "$RECEIVER_IMAGE" "$REDIS_IMAGE"; do docker pull -q "$image" >/dev/null; done
 docker network create "$net" >/dev/null
 docker run -d --name "$id-pg" --network "$net" --network-alias pg \
 	-e POSTGRES_USER=app -e "POSTGRES_PASSWORD=$PG_PASSWORD" -e POSTGRES_DB=app "$PG_IMAGE" >/dev/null
@@ -85,6 +86,7 @@ docker run -d --name "$id-pg2" --network "$net" --network-alias pg2 \
 	-e POSTGRES_USER=postgres -e "POSTGRES_PASSWORD=$PG_PASSWORD" "$PG_IMAGE" >/dev/null
 docker run -d --name "$id-minio" --network "$net" --network-alias minio \
 	-e MINIO_ROOT_USER=itest -e "MINIO_ROOT_PASSWORD=$MINIO_SECRET" "$MINIO_IMAGE" server /data >/dev/null
+docker run -d --name "$id-redis" --network "$net" --network-alias redis "$REDIS_IMAGE" >/dev/null
 # Records each request as "<method> <path> <body>" and answers 200.
 docker run -d --name "$id-hc" --network "$net" --network-alias hc "$RECEIVER_IMAGE" python -c '
 import http.server, time
@@ -204,7 +206,10 @@ ls_tier weekly | grep -Fx "itest-$week.r1.tar.zst.age.sha256" >/dev/null ||
 	fail "the unverified weekly key must be left alone and a repair key used"
 [ "$(verified itest monthly | wc -l)" = 1 ] || fail "expected 1 verified monthly archive"
 requests | grep "^GET /hc/$HC_TOKEN/start?rid=" >/dev/null || fail "no start ping"
-requests | grep "^POST /hc/$HC_TOKEN?rid=[^ ]* ok name=itest .*databases=6 " >/dev/null || fail "no success ping with 6 databases"
+first_marker=$(verified itest daily)
+first_sha=$(dbb "$IMAGE" rclone --log-level ERROR cat "m:backups/itest/daily/$first_marker" | awk '{print $1}')
+requests | grep "^POST /hc/$HC_TOKEN?rid=[^ ]* ok name=itest .*sha256=$first_sha databases=6 " >/dev/null ||
+	fail "the success ping did not contain the verified archive digest and database count"
 
 step "second backup keeps the verified weekly and monthly copies"
 sleep 1
@@ -311,7 +316,11 @@ fi
 
 step "pg-restore-all into a fresh cluster with a different bootstrap role"
 pg2=("${me[@]}" -e PGHOST=pg2 -e PGUSER=postgres -e "PGPASSWORD=$PG_PASSWORD" -v "$R:/restore:ro")
+docker exec "$id-pg2" psql -U postgres -d postgres -c 'CREATE ROLE bob NOLOGIN CONNECTION LIMIT 3' >/dev/null
 dbb "${pg2[@]}" "$IMAGE" pg-restore-all /restore
+docker exec "$id-pg2" psql -U postgres -d postgres -Atc \
+	"SELECT rolcanlogin::text || ':' || rolconnlimit FROM pg_roles WHERE rolname = 'bob'" |
+	grep -qx 'false:3' || fail "globals changed an existing role's attributes"
 q() { dbb "${pg2[@]}" "$IMAGE" pg psql -X -A -t -v ON_ERROR_STOP=1 -d "$1" -c "$2" | tr -d '[:space:]'; }
 [ "$(q app 'SELECT count(*) FROM items')" = 1234 ] || fail "items rows"
 [ "$(q second 'SELECT v FROM t')" = 42 ] || fail "second rows"
@@ -344,6 +353,104 @@ size=$(requests | grep -o 'archive_bytes=[0-9]*' | tail -n 1 | cut -d= -f2)
 # (counting three copies would refuse it).
 dbb -e BACKUP_NAME=itest "${common[@]}" "${s3target[@]}" -e "BACKUP_BUCKET_MAX_BYTES=$((used + size * 3 / 2))" \
 	"$IMAGE" backup
+
+step "dump-only role, independent table inventory, and optional Redis snapshot"
+docker exec "$id-pg" psql -U app -d app -v ON_ERROR_STOP=1 -c \
+	"CREATE ROLE backup_reader LOGIN BYPASSRLS PASSWORD '$PG_PASSWORD'; GRANT pg_read_all_data TO backup_reader;"
+for _ in $(seq 30); do
+	docker exec "$id-redis" redis-cli ping 2>/dev/null | grep -qx PONG && break
+	sleep 0.2
+done
+docker exec "$id-redis" redis-cli set backup-test captured >/dev/null
+role_env=(-e BACKUP_NAME=limited "${common[@]}" -e PG_GLOBALS=false -e PG_DATABASES=app
+	-e PGUSER=unused_fixture_role -e PGPASSWORD=
+	-e BACKUP_PGUSER=backup_reader -e "BACKUP_PGPASSWORD=$PG_PASSWORD"
+	-e BACKUP_TARGET=m:backups -e BACKUP_PREFIX=limited -e BACKUP_PATHS= -e BACKUP_S3_SOURCES=)
+cat >"$tmp/missing-table" <<'STUB'
+#!/bin/sh
+set -eu -o pipefail
+/usr/libexec/postgresql18/pg_restore "$@" | awk '!/ TABLE DATA public items /'
+STUB
+chmod +x "$tmp/missing-table"
+if missing=$(dbb "${role_env[@]}" \
+	-v "$tmp/missing-table:/usr/libexec/postgresql16/pg_restore:ro" "$IMAGE" backup); then
+	fail "missing table data passed the independent catalog check"
+fi
+[[ "$missing" == *"dump is missing table data"* ]] || fail "expected the catalog check to reject missing table data"
+dbb "${role_env[@]}" -e BACKUP_REDIS_RDB=true "$IMAGE" backup
+mkdir "$tmp/limited"
+chmod 777 "$tmp/limited"
+limited_marker=$(dbb "$IMAGE" rclone --log-level ERROR lsf --files-only m:backups/limited/daily/ | grep '\.sha256$')
+limited_sha=$(dbb "$IMAGE" rclone --log-level ERROR cat "m:backups/limited/daily/$limited_marker" | awk '{print $1}')
+restore_limited=("${me[@]}" "${role_env[@]}" -v "$tmp/age/identity:/run/secrets/age-identity:ro" -v "$tmp/limited:/restore")
+if dbb "${restore_limited[@]}" -e "RESTORE_EXPECTED_SHA256=$(printf '%064d' 0)" "$IMAGE" restore latest; then
+	fail "restore accepted a digest other than the trusted checksum"
+fi
+dbb "${restore_limited[@]}" -e "RESTORE_EXPECTED_SHA256=$limited_sha" "$IMAGE" restore latest
+limited=$(find "$tmp/limited" -mindepth 1 -maxdepth 1 -type d)
+[ -s "$limited/redis/dump.rdb" ] && [ ! -e "$limited/postgres/globals.sql" ] || fail "wrong limited archive contents"
+lim_target=("${me[@]}" -e PGHOST=pg2 -e PGUSER=postgres -e "PGPASSWORD=$PG_PASSWORD" -v "$limited:/restore:ro")
+dbb "${lim_target[@]}" "$IMAGE" pg-restore-db /restore app limited_readback
+dbb "${lim_target[@]}" "$IMAGE" pg psql -At -d limited_readback -c 'SELECT count(*) FROM notes' |
+	grep -qx '2' || fail "dump-only role lost rows behind RLS"
+docker run --rm -v "$limited/redis:/data:ro" "$REDIS_IMAGE" sh -c \
+	'redis-server --save "" --appendonly no --dir /data --daemonize yes || exit
+	for i in $(seq 30); do redis-cli ping 2>/dev/null | grep -qx PONG && break; sleep 0.2; done
+	redis-cli get backup-test' |
+	grep -qx captured || fail "the restored RDB does not contain the marker"
+
+step "swap keeps the previous database and refuses an active target"
+docker exec "$id-pg2" psql -U postgres -d limited_readback -c 'CREATE TABLE after_snapshot (id int)' >/dev/null
+docker exec -d "$id-pg2" psql -U postgres -d limited_readback -c 'SELECT pg_sleep(60)'
+for _ in $(seq 30); do
+	[ "$(docker exec "$id-pg2" psql -U postgres -d postgres -Atc \
+		"SELECT count(*) FROM pg_stat_activity WHERE datname = 'limited_readback'")" -gt 0 ] && break
+	sleep 0.2
+done
+if dbb "${lim_target[@]}" "$IMAGE" pg-restore-db /restore app limited_readback --swap; then
+	fail "swap accepted an active target"
+fi
+docker exec "$id-pg2" psql -U postgres -d limited_readback -Atc "SELECT to_regclass('after_snapshot')" |
+	grep -qx after_snapshot || fail "a failed swap changed the target"
+docker exec "$id-pg2" psql -U postgres -d postgres -Atc \
+	"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'limited_readback'" >/dev/null
+dbb "${lim_target[@]}" "$IMAGE" pg-restore-db /restore app limited_readback --swap
+old_db=$(docker exec "$id-pg2" psql -U postgres -d postgres -Atc \
+	"SELECT datname FROM pg_database WHERE datname LIKE 'db_backup_before_%'")
+docker exec "$id-pg2" psql -U postgres -d "$old_db" -Atc "SELECT to_regclass('after_snapshot')" |
+	grep -qx after_snapshot || fail "successful swap lost the old database"
+[[ -z $(docker exec "$id-pg2" psql -U postgres -d limited_readback -Atc "SELECT to_regclass('after_snapshot')") ]] ||
+	fail "successful swap retained data written after the snapshot"
+
+step "advisory lock rejects a backup in another container"
+docker exec -d "$id-pg" psql -U app -d postgres -c \
+	"SELECT pg_advisory_lock(hashtext('db-backup:limited'), hashtext('limited')); SELECT pg_sleep(60);"
+for _ in $(seq 30); do
+	[ "$(docker exec "$id-pg" psql -U app -d postgres -Atc \
+		"SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted")" -gt 0 ] && break
+	sleep 0.2
+done
+rc=0
+dbb "${role_env[@]}" "$IMAGE" backup || rc=$?
+[ "$rc" = 3 ] || fail "the cross-container advisory lock should refuse the run (exit $rc)"
+docker exec "$id-pg" psql -U app -d postgres -Atc \
+	"SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory'" >/dev/null
+
+step "whole-run watchdog also stops a long retry delay"
+start=$(date +%s)
+if dbb "${role_env[@]}" -e PG_DATABASES=missing_fixture_db -e BACKUP_ATTEMPTS=2 \
+	-e BACKUP_RETRY_DELAY=60 -e BACKUP_MAX_RUNTIME=5 "$IMAGE" backup; then
+	fail "a run beyond BACKUP_MAX_RUNTIME must fail"
+fi
+[ $(($(date +%s) - start)) -lt 40 ] || fail "the runtime watchdog did not stop the retry wait"
+requests | grep "^POST /hc/$HC_TOKEN/fail?rid=[^ ]* stage=timeout$" >/dev/null ||
+	fail "the runtime watchdog did not send a failure ping"
+
+step "connection timeout bounds a non-PostgreSQL endpoint"
+if bad_connection=$(dbb "${role_env[@]}" -e PGHOST=hc -e PGPORT=8080 -e PGCONNECT_TIMEOUT=2 "$IMAGE" backup); then
+	fail "a stalled PostgreSQL connection succeeded"
+fi
+[[ "$bad_connection" == *"timeout expired"* ]] || fail "PGCONNECT_TIMEOUT did not stop the connection"
 
 step "failure: fixed stage categories in the fail ping and the alert"
 if dbb -e BACKUP_NAME=itest "${common[@]}" -e BACKUP_TARGET=m:missing-bucket/itest "$IMAGE" backup; then
@@ -406,7 +513,7 @@ printf '%s' "$out" | grep 'is not on a tmpfs' >/dev/null || fail "no tmpfs error
 
 step "scheduler: catch-up after the slot, healthy, lock, stops on SIGTERM"
 sched=(-d --network "$net" --tmpfs /tmp:mode=1777 "${s3env[@]}" -e BACKUP_NAME=itest "${common[@]}"
-	-e BACKUP_TARGET=m:backups -e BACKUP_PREFIX=sched -e BACKUP_SCHEDULE=00:00)
+	-e BACKUP_TARGET=m:backups -e BACKUP_PREFIX=sched -e 'BACKUP_SCHEDULE=00:00,23:59')
 docker run --name "$id-sched" "${sched[@]}" "$IMAGE" >/dev/null
 for _ in $(seq 90); do
 	docker logs "$id-sched" 2>&1 | grep 'next backup at' >/dev/null && break
@@ -445,6 +552,19 @@ done
 docker logs "$id-sched3" >>"$logs" 2>&1
 docker logs "$id-sched3" 2>&1 | grep 'running now' >/dev/null || fail "an orphan marker suppressed the catch-up"
 docker rm -f "$id-sched3" >/dev/null
+
+# A daily backup alone is not enough when retention tiers were only partially published.
+monthly=$(dbb "$IMAGE" rclone --log-level ERROR lsf --files-only m:backups/sched/monthly/ | grep '\.tar\.zst\.age$')
+printf invalid | dbb -i "$IMAGE" rclone --log-level ERROR rcat "m:backups/sched/monthly/$monthly.sha256"
+docker run --name "$id-sched4" "${sched[@]}" "$IMAGE" >/dev/null
+for _ in $(seq 90); do
+	docker logs "$id-sched4" 2>&1 | grep 'next backup at' >/dev/null && break
+	sleep 1
+done
+docker logs "$id-sched4" 2>&1 | grep 'running now' >/dev/null || fail "a corrupt monthly marker suppressed catch-up"
+dbb "$IMAGE" rclone --log-level ERROR lsf --files-only m:backups/sched/monthly/ |
+	grep -q '\.r1\.tar\.zst\.age\.sha256$' || fail "catch-up did not repair the monthly tier"
+docker rm -f "$id-sched4" >/dev/null
 
 step "only a 2xx response counts as delivered"
 redirect=$(dbb "$IMAGE" sh -c '. /usr/local/lib/db-backup/common.sh
