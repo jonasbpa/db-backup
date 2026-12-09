@@ -13,3 +13,11 @@ updates:
       interval: weekly
     commit-message:
       prefix: deps
+    # Stay on Alpine 3.23: 3.25 has no postgresql16-client package, which the image needs to back up
+    # PostgreSQL 16. Digest updates of the pinned tag are not ignored. Revisit when the PostgreSQL 16
+    # servers are upgraded, or before Alpine 3.23 reaches end of support.
+    ignore:
+      - dependency-name: alpine
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-major
