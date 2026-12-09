@@ -26,7 +26,3 @@
 * **project:** prepare the backup image for public releases ([c026f97](https://github.com/jonasbpa/db-backup/commit/c026f9708f5217b5caff041b0ae85a591819f824))
 * restore folder, marker reuse, budget and delivery rules ([0aba47b](https://github.com/jonasbpa/db-backup/commit/0aba47bc22c40ba1c74c9f3e843cd4b44c949e1c))
 * tmpfs staging, verified archives, guardrails and full restore ([de0e90a](https://github.com/jonasbpa/db-backup/commit/de0e90a2e8b8b0ca1f11230f5023fc9a0f1d6bd4))
-
-## Changelog
-
-Release entries are maintained by Release Please and record changes in each published image version.
