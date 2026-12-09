@@ -2,7 +2,7 @@
 # age >= 1.3.0 is needed for post-quantum (age1pq1...) recipients; Alpine 3.23 ships 1.2.1, so the
 # official static release is used, verified against pinned checksums. Both stages share the same
 # base; Dependabot updates the two FROM lines together.
-FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 AS age
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS age
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 ARG TARGETARCH
 ARG AGE_VERSION=v1.3.2
@@ -20,7 +20,7 @@ RUN case "$TARGETARCH" in \
 	&& tar -xzf "$file" \
 	&& install -m 755 age/age age/age-keygen /usr/local/bin/
 
-FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 ARG VERSION=dev
 
