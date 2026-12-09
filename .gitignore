@@ -1,0 +1,26 @@
+# Settings and secrets
+.env
+.env.*
+*.env
+*.key
+*.pem
+*identity*.txt
+
+# Backups and restored data (README quick start)
+/backups/
+/restore/
+*.tar.zst.age
+*.tar.zst.age.sha256
+*.dump
+*.rdb
+
+# Logs
+*.log
+
+# OS and editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
