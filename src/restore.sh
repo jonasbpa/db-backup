@@ -2,14 +2,15 @@
 # shellcheck shell=busybox
 # Downloads one archive, decrypts it with an age identity mounted at run time and unpacks it into
 # private staging. Only after the member names, links, the exact file inventory, every checksum
-# and every dump verify is the tree moved into the empty destination; on any failure the
-# destination is left as it was. Loading the data into a server is a separate step (pg-restore-all).
+# and every dump verify is the tree published, with a single rename, as <dest>/<archive name>
+# (for example /restore/app-20260101T053500Z). On any failure nothing appears under <dest>.
+# Loading the data into a server is a separate step (pg-restore-all).
 #
 #   restore <archive> [dest]
 #
-# <archive> is "latest" (newest verified daily archive), a key relative to BACKUP_TARGET such as
-# daily/app-20260101T053500Z.tar.zst.age (under BACKUP_PREFIX when set), an rclone remote:path or
-# an absolute local path.
+# <archive> is "latest" (the newest daily archive whose marker matches its contents), a key
+# relative to BACKUP_TARGET such as daily/app-20260101T053500Z.tar.zst.age (under BACKUP_PREFIX
+# when set), an rclone remote:path or an absolute local path. [dest] defaults to /restore.
 set -eu -o pipefail
 umask 077
 
@@ -22,26 +23,23 @@ identity=${AGE_IDENTITY_FILE:-/run/secrets/age-identity}
 
 [ -n "$ref" ] || die "usage: restore <latest|archive> [dest]"
 [ -r "$identity" ] || die "age identity not readable at $identity (mount it read-only, or set AGE_IDENTITY_FILE)"
-if [ -e "$dest" ] && [ -n "$(ls -A "$dest")" ]; then
-	die "destination $dest is not empty"
-fi
 on_tmpfs /tmp || log "warning: /tmp is not a tmpfs; decrypted data passes through the container's writable layer"
 
+# Candidates, best first: for "latest" every marked daily archive (newest period, then highest
+# repair key), each checked against its marker in turn; otherwise just the given archive.
 if [ "$ref" = latest ]; then
 	[ -n "${BACKUP_TARGET:-}" ] || die "BACKUP_TARGET is required to find the latest archive"
 	[ -n "${BACKUP_NAME:-}" ] || die "BACKUP_NAME is required to find the latest archive"
-	newest=$(rclone_q lsf --files-only "$(target_path daily)/" | newest_verified "$BACKUP_NAME" daily)
-	[ -n "$newest" ] || die "no verified archive found under daily/"
-	ref="daily/$newest"
+	candidates=$(rclone_q lsf --files-only "$(target_path daily)/" | verified_candidates "$BACKUP_NAME" daily |
+		sed 's#^#daily/#')
+	[ -n "$candidates" ] || die "no verified archive found under daily/"
+	require_marker=yes
+else
+	candidates=$ref
+	require_marker=no
 fi
-case "$ref" in
-/* | *:*) src=$ref ;;
-*)
-	[ -n "${BACKUP_TARGET:-}" ] || die "BACKUP_TARGET is required for a relative archive key"
-	src=$(target_path "$ref")
-	;;
-esac
 
+mkdir -p "$dest"
 work=$(mktemp -d /tmp/db-restore.XXXXXX)
 partial=
 cleanup() {
@@ -51,17 +49,39 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM INT
 
-log "downloading $ref"
-rclone_q copyto "$src" "$work/archive"
-sha=$(sha256sum "$work/archive" | awk '{print $1}')
-log "archive sha256 $sha"
-# The marker written when the archive was published, when there is one.
-if rclone_q cat "$src.sha256" >"$work/marker" 2>/dev/null && [ -s "$work/marker" ]; then
-	[ "$(awk '{print $1}' "$work/marker")" = "$sha" ] || die "archive does not match its published checksum"
-	log "matches its published checksum"
-else
+chosen=
+for candidate in $candidates; do
+	case "$candidate" in
+	/* | *:*) src=$candidate ;;
+	*)
+		[ -n "${BACKUP_TARGET:-}" ] || die "BACKUP_TARGET is required for a relative archive key"
+		src=$(target_path "$candidate")
+		;;
+	esac
+	name=$(basename "$candidate" "$ARCHIVE_SUFFIX")
+	[ ! -e "$dest/$name" ] || die "$dest/$name already exists"
+	log "downloading $candidate"
+	rm -f "$work/archive" "$work/marker"
+	rclone_q copyto "$src" "$work/archive"
+	sha=$(sha256sum "$work/archive" | awk '{print $1}')
+	log "archive sha256 $sha"
+	# The marker written when the archive was published, when there is one.
+	if rclone_q cat "$src.sha256" >"$work/marker" 2>/dev/null && [ -s "$work/marker" ]; then
+		if [ "$(awk '{print $1}' "$work/marker")" = "$sha" ]; then
+			log "matches its published checksum"
+			chosen=$candidate
+			break
+		fi
+		[ "$require_marker" = yes ] || die "archive does not match its published checksum"
+		log "warning: $candidate does not match its published checksum; trying the next archive"
+		continue
+	fi
+	[ "$require_marker" = no ] || continue
 	log "warning: no published checksum marker for this archive"
-fi
+	chosen=$candidate
+	break
+done
+[ -n "$chosen" ] || die "no archive matched its published checksum"
 
 log "decrypting"
 mkdir "$work/tree"
@@ -103,22 +123,13 @@ for dump in "$work/tree"/postgres/*.dump; do
 	"$(newest_pg_bin)/pg_restore" --list "$dump" >/dev/null || die "$(basename "$dump") is not a readable dump"
 done
 
-# Publish: claim the destination with an atomic mkdir, recheck it is otherwise empty, copy into
-# the claim (same file system as the destination), then move the entries into place.
-mkdir -p "$dest"
-partial="$dest/.db-backup-restore.partial"
-mkdir "$partial" 2>/dev/null || {
-	partial=
-	die "another restore is writing to $dest"
-}
-[ "$(ls -A "$dest")" = .db-backup-restore.partial ] || die "destination $dest is not empty"
+# Publish: copy into a hidden sibling on the destination's file system, then rename it into place
+# in one step, so <dest>/<name> is either absent or complete.
+partial=$(mktemp -d "$dest/.restore.XXXXXX")
 cp -a "$work/tree/." "$partial/"
-for entry in "$partial"/* "$partial"/.[!.]*; do
-	[ -e "$entry" ] || continue
-	mv "$entry" "$dest/"
-done
-rmdir "$partial"
+[ ! -e "$dest/$name" ] || die "$dest/$name appeared during the restore"
+mv "$partial" "$dest/$name"
 partial=
 
-log "restored and verified $(grep -c . "$dest/SHA256SUMS") files into $dest"
-cat "$dest/MANIFEST"
+log "restored and verified $(grep -c . "$dest/$name/SHA256SUMS") files into $dest/$name"
+cat "$dest/$name/MANIFEST"

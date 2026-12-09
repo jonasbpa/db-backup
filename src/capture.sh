@@ -141,12 +141,15 @@ SQL
 			id=$(printf '%s' "$src" | sed 's/%/%25/g; s/:/%3A/g; s#/#%2F#g')
 			[ ! -e "$payload/s3/$id" ] || die "BACKUP_S3_SOURCES lists $src twice"
 			stage "s3:$id"
+			# Objects and their metadata live in separate names inside the source's own folder, so
+			# no source can collide with another source's metadata.
+			mkdir -p "$payload/s3/$id/objects"
 			# Object list with metadata (content type, user metadata), kept for the restore.
-			rclone_q lsjson -R --files-only --metadata "$src" >"$payload/s3/$id.lsjson"
-			rclone_q copy "$src" "$payload/s3/$id"
+			rclone_q lsjson -R --files-only --metadata "$src" >"$payload/s3/$id/metadata.lsjson"
+			rclone_q copy "$src" "$payload/s3/$id/objects"
 			# Compares contents, also where the backend exposes no usable hash.
-			rclone_q check --one-way --download "$src" "$payload/s3/$id"
-			count=$(find "$payload/s3/$id" -type f | wc -l | tr -d ' ')
+			rclone_q check --one-way --download "$src" "$payload/s3/$id/objects"
+			count=$(find "$payload/s3/$id/objects" -type f | wc -l | tr -d ' ')
 			object_count=$((object_count + count))
 			printf '%s\t%s\n' "$id" "$src" >>"$payload/s3/SOURCES"
 		done
@@ -231,10 +234,18 @@ if [ -n "${BACKUP_BUCKET_MAX_BYTES:-}${BACKUP_BUCKET_WARN_BYTES:-}" ]; then
 	case "$BACKUP_TARGET" in
 	/*) mkdir -p "$BACKUP_TARGET" ;;
 	esac
-	# The whole BACKUP_TARGET (all prefixes), plus up to three new copies of this archive.
+	# The whole BACKUP_TARGET (all prefixes), plus one copy of this archive per tier that has no
+	# object for its key yet (a retry after a partial upload only adds what is still missing).
 	used=$(rclone_q size --json "${BACKUP_TARGET%/}" | sed -n 's/.*"bytes":\([0-9]*\).*/\1/p')
 	is_uint "$used" || die "cannot measure the bucket usage"
-	projected=$((used + 3 * bytes))
+	due=0
+	for pair in "daily:$BACKUP_NAME-$stamp" "weekly:$BACKUP_NAME-$week" "monthly:$BACKUP_NAME-$month"; do
+		if ! rclone_q lsf --files-only "$target/${pair%%:*}/" 2>/dev/null |
+			grep -E "^${pair#*:}(\\.r[0-9]+)?\\.tar\\.zst\\.age\$" >/dev/null; then
+			due=$((due + 1))
+		fi
+	done
+	projected=$((used + due * bytes))
 	if [ -n "${BACKUP_BUCKET_MAX_BYTES:-}" ] && [ "$projected" -gt "$BACKUP_BUCKET_MAX_BYTES" ]; then
 		die "bucket holds $used bytes; with this archive it could reach $projected, above BACKUP_BUCKET_MAX_BYTES; nothing uploaded"
 	fi
@@ -254,13 +265,15 @@ readback() { # readback <key>: SHA-256 of the stored object
 	rclone_q cat "$target/$1" | sha256sum | awk '{print $1}'
 }
 
-mark() { # mark <tier> <file>: records a verified copy
+mark() { # mark <tier> <file>: records a verified copy (only ever written once per key)
 	printf '%s  %s\n' "$sha" "$2" | rclone_q rcat "$target/$1/$2.sha256"
 }
 
 # publish <tier> <base> <reuse>: stores the archive as <base>.tar.zst.age, or <base>.rN.tar.zst.age
-# when that key holds something else (keys are immutable and may be locked). With reuse=yes, an
-# existing verified copy of the same period satisfies the tier.
+# when that key is unusable. Objects and markers are never overwritten (keys are immutable and may
+# be locked): an existing marker is read and either reused (same digest) or, when it names another
+# digest, makes the key unusable. With reuse=yes, an existing verified copy of the same period
+# satisfies the tier.
 publish() {
 	tier=$1
 	base=$2
@@ -268,29 +281,40 @@ publish() {
 	list=$(listing "$tier")
 	for n in '' .r1 .r2 .r3 .r4 .r5; do
 		key="$base$n$ARCHIVE_SUFFIX"
+		want=
+		if printf '%s\n' "$list" | grep -Fx "$key.sha256" >/dev/null; then
+			want=$(rclone_q cat "$target/$tier/$key.sha256" | awk '{print $1}')
+		fi
 		if printf '%s\n' "$list" | grep -Fx "$key" >/dev/null; then
 			have=$(readback "$tier/$key")
-			if [ "$have" = "$sha" ]; then
+			if [ "$have" = "$sha" ] && [ -z "$want" ]; then
 				mark "$tier" "$key"
 				log "$tier/$key already holds this archive; verified"
 				uploaded="$uploaded $tier/$key"
 				return 0
 			fi
-			if [ "$3" = yes ] && printf '%s\n' "$list" | grep -Fx "$key.sha256" >/dev/null; then
-				want=$(rclone_q cat "$target/$tier/$key.sha256" | awk '{print $1}')
-				if [ "$have" = "$want" ]; then
-					log "$tier/$key is a verified copy for this period; kept"
-					return 0
-				fi
+			if [ "$have" = "$sha" ] && [ "$want" = "$sha" ]; then
+				log "$tier/$key already holds this archive, verified earlier"
+				uploaded="$uploaded $tier/$key"
+				return 0
 			fi
-			log "warning: $tier/$key does not verify; trying the next key"
+			if [ "$3" = yes ] && [ -n "$want" ] && [ "$have" = "$want" ]; then
+				log "$tier/$key is a verified copy for this period; kept"
+				return 0
+			fi
+			log "warning: $tier/$key does not verify against this archive or its marker; trying the next key"
+			continue
+		fi
+		# No object, but a marker naming another archive: an orphan that may be locked.
+		if [ -n "$want" ] && [ "$want" != "$sha" ]; then
+			log "warning: $tier/$key has a marker for another archive; trying the next key"
 			continue
 		fi
 		stage "upload:$tier"
 		rclone_q copyto --immutable "$archive" "$target/$tier/$key"
 		stage "verify:$tier"
 		[ "$(readback "$tier/$key")" = "$sha" ] || die "uploaded $tier/$key does not match the local archive"
-		mark "$tier" "$key"
+		[ -n "$want" ] || mark "$tier" "$key"
 		log "uploaded and verified $tier/$key"
 		uploaded="$uploaded $tier/$key"
 		return 0

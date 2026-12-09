@@ -38,7 +38,14 @@ schedule() {
 		[ "$(date -u +%s)" -ge "$slot" ] || return 1
 		[ -n "${BACKUP_TARGET:-}" ] && [ -n "${BACKUP_NAME:-}" ] || return 0
 		list=$(rclone_q lsf --files-only "$(target_path daily)/" 2>/dev/null) || return 0
-		! printf '%s\n' "$list" | grep -E "^${BACKUP_NAME}-${today}T[0-9]{6}Z(\.r[0-9]+)?\.tar\.zst\.age\.sha256\$" >/dev/null
+		# Today counts as done only when an archive and its marker are both there.
+		for marker in $(printf '%s\n' "$list" |
+			{ grep -E "^${BACKUP_NAME}-${today}T[0-9]{6}Z(\.r[0-9]+)?\.tar\.zst\.age\.sha256\$" || true; }); do
+			if printf '%s\n' "$list" | grep -Fx "${marker%.sha256}" >/dev/null; then
+				return 1
+			fi
+		done
+		return 0
 	}
 
 	run() {

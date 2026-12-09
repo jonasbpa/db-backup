@@ -88,16 +88,22 @@ archive_regex() { # archive_regex <name> <daily|weekly|monthly>
 	printf '^%s-%s(\\.r[0-9]+)?\\.tar\\.zst\\.age$' "$1" "$_p"
 }
 
-# Prints the newest verified (marker present) archive of <name> in <tier>, given that tier's listing
-# on stdin.
-newest_verified() { # newest_verified <name> <tier>
+# Prints the archives of <name> in <tier> that have a marker, newest period first and, within a
+# period, the highest repair key (.rN) first, given that tier's listing on stdin. Callers still
+# check each candidate against its marker and move on to the next one on a mismatch.
+verified_candidates() { # verified_candidates <name> <tier>
 	_list=$(cat)
-	printf '%s\n' "$_list" | { grep -E "$(archive_regex "$1" "$2")" || true; } | sort -r | while read -r _f; do
+	printf '%s\n' "$_list" | { grep -E "$(archive_regex "$1" "$2")" || true; } | while read -r _f; do
 		if printf '%s\n' "$_list" | grep -Fx "$_f.sha256" >/dev/null; then
-			printf '%s\n' "$_f"
-			break
+			_rest=${_f#"$1"-}
+			_period=${_rest%%.*}
+			case "$_rest" in
+			*.r[0-9]*.tar.zst.age) _n=${_rest#*.r} _n=${_n%%.*} ;;
+			*) _n=0 ;;
+			esac
+			printf '%s %s %s\n' "$_period" "$_n" "$_f"
 		fi
-	done
+	done | sort -k1,1r -k2,2nr | awk '{print $3}'
 }
 
 # --- PostgreSQL clients -------------------------------------------------------------------------
@@ -147,7 +153,7 @@ curl_quote() {
 # never through process arguments, because Healthchecks and webhook URLs are credentials. curl's
 # own errors are discarded so it cannot echo the URL.
 http_send() {
-	{
+	_code=$({
 		echo 'silent'
 		echo 'fail'
 		echo 'max-time = 15'
@@ -157,7 +163,13 @@ http_send() {
 			echo "header = $(curl_quote "Content-Type: ${3:-text/plain}")"
 			echo "data-raw = $(curl_quote "$2")"
 		fi
-	} | curl --config - 2>/dev/null
+		echo 'write-out = "%{http_code}"'
+	} | curl --config - 2>/dev/null) || return 1
+	# Only a 2xx counts as delivered: redirects are not followed, so a 3xx means nothing arrived.
+	case "$_code" in
+	2??) return 0 ;;
+	*) return 1 ;;
+	esac
 }
 
 # hc_ping [start|fail|""] [body]. Never logs the URL: the ping UUID is a credential.

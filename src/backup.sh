@@ -16,9 +16,19 @@ config_error() {
 	exit 2
 }
 
-# Monitoring first, so later configuration errors can still be reported.
-load_file_var HC_PING_URL || die "HC_PING_URL_FILE is not readable"
-load_file_var ALERT_WEBHOOK_URL || die "ALERT_WEBHOOK_URL_FILE is not readable"
+# Monitoring first, so later configuration errors can still be reported. Each channel is loaded on
+# its own, so one unreadable file never silences the other; the error then goes out through
+# whichever channel works.
+monitoring_error=
+if ! load_file_var HC_PING_URL; then
+	HC_PING_URL=
+	monitoring_error="HC_PING_URL_FILE is not readable"
+fi
+if ! load_file_var ALERT_WEBHOOK_URL; then
+	ALERT_WEBHOOK_URL=
+	monitoring_error="${monitoring_error:+$monitoring_error; }ALERT_WEBHOOK_URL_FILE is not readable"
+fi
+[ -z "$monitoring_error" ] || config_error "$monitoring_error"
 load_file_var PGPASSWORD || config_error "PGPASSWORD_FILE is not readable"
 load_file_var AGE_RECIPIENTS || config_error "AGE_RECIPIENTS_FILE is not readable"
 
