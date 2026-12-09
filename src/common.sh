@@ -62,6 +62,15 @@ rclone_q() {
 	rclone --log-level ERROR --s3-no-check-bucket "$@"
 }
 
+# Absolute and plain relative paths use the local backend.
+is_local_target() {
+	case "$BACKUP_TARGET" in
+	/*) return 0 ;;
+	*:*) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
 # Where the daily/, weekly/ and monthly/ folders live: BACKUP_TARGET (an rclone remote:bucket or a
 # local directory), plus BACKUP_PREFIX when several services share one bucket.
 target_root() {

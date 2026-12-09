@@ -361,15 +361,21 @@ plan() {
 }
 
 budgeted=${BACKUP_BUCKET_MAX_BYTES:-}${BACKUP_BUCKET_WARN_BYTES:-}
+if [ -n "$budgeted" ] && is_local_target; then
+	stage budget
+	mkdir -p -- "$BACKUP_TARGET"
+	# Lock the target directory itself, across prefixes and staging directories.
+	# Keep the descriptor open through publication without adding a file to the measured usage.
+	if [ -n "${BACKUP_BUCKET_MAX_BYTES:-}" ]; then
+		exec 7<"$BACKUP_TARGET"
+		flock -x 7
+	fi
+fi
 if [ -n "$budgeted" ]; then
 	for tier in daily weekly monthly; do
 		plan "$tier"
 	done
 	stage budget
-	# A local target may not exist before its first archive; a bucket must exist.
-	case "$BACKUP_TARGET" in
-	/*) mkdir -p "$BACKUP_TARGET" ;;
-	esac
 	used=$(rclone_q size --json "${BACKUP_TARGET%/}" | sed -n 's/.*"bytes":\([0-9]*\).*/\1/p')
 	is_uint "$used" || die "cannot measure the bucket usage"
 	projected=$used
@@ -393,6 +399,9 @@ for tier in daily weekly monthly; do
 	[ -n "$budgeted" ] || plan "$tier"
 	publish_tier "$tier"
 done
+
+# Release the local budget lock after the last archive and marker are published.
+exec 7>&-
 
 # --- 4. Prune -----------------------------------------------------------------------------------
 

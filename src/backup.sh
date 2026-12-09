@@ -79,6 +79,17 @@ for n in BACKUP_ATTEMPTS BACKUP_ATTEMPT_TIMEOUT BACKUP_MAX_RUNTIME KEEP_DAILY KE
 	eval "v=\${$n:-1}"
 	[ "$v" -ge 1 ] || config_error "$n must be at least 1"
 done
+# Remote targets use a PostgreSQL lock shared across prefixes in the same maintenance database.
+# Without PostgreSQL, writers must share the existing run lock on a common filesystem.
+budget_target=
+if [ -n "${BACKUP_BUCKET_MAX_BYTES:-}" ] && ! is_local_target; then
+	if [ -n "${PGHOST:-}" ] && [ "${PG_DATABASES:-auto}" != none ]; then
+		budget_target=${BACKUP_TARGET%/}
+	elif [ -z "${BACKUP_LOCK_FILE:-}" ]; then
+		config_error "a capped remote target without PostgreSQL requires a shared BACKUP_LOCK_FILE"
+	fi
+fi
+
 # A server that never answers must not hang the run.
 export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-30}"
 [ "$PGCONNECT_TIMEOUT" -ge 1 ] || config_error "PGCONNECT_TIMEOUT must be at least 1"
@@ -150,10 +161,16 @@ if [ -n "${PGHOST:-}" ] && [ "${PG_DATABASES:-auto}" != none ]; then
 	mkfifo "$lock_dir/input"
 	PGAPPNAME="db-backup:$RUN_ID" "$(newest_pg_bin)/psql" -XAtqw -v ON_ERROR_STOP=1 \
 		-d "${PGDATABASE:-postgres}" -v lock_name="$BACKUP_NAME" -v lock_prefix="${BACKUP_PREFIX:-}" \
-		<"$lock_dir/input" >"$lock_dir/result" &
+		-v budget_target="$budget_target" <"$lock_dir/input" >"$lock_dir/result" &
 	lock_pid=$!
 	exec 8>"$lock_dir/input"
-	printf '%s\n' "SELECT pg_try_advisory_lock(hashtext('db-backup:' || :'lock_name'), hashtext(rtrim(:'lock_prefix', '/'))), pg_backend_pid();" >&8
+	cat >&8 <<'SQL'
+SELECT CASE
+  WHEN NOT pg_try_advisory_lock(hashtext('db-backup:' || :'lock_name'), hashtext(rtrim(:'lock_prefix', '/'))) THEN false
+  WHEN :'budget_target' = '' THEN true
+  ELSE pg_try_advisory_lock(hashtextextended('db-backup:budget:' || rtrim(:'budget_target', '/'), 0))
+END, pg_backend_pid();
+SQL
 	while [ ! -s "$lock_dir/result" ] && kill -0 "$lock_pid" 2>/dev/null; do
 		sleep 0.1 &
 		wait $!

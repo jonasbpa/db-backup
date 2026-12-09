@@ -102,6 +102,8 @@ These secrets also accept a `<NAME>_FILE` variant pointing to a mounted file: `P
 | `BACKUP_ALLOW_DISK_STAGING` | `false` | Allow staging outside a tmpfs (plaintext then reaches the container's writable layer). |
 | `BACKUP_LOCK_FILE` | `<staging>/state/lock` | Lock held for the whole run; put it on a shared volume to coordinate several containers. |
 
+Capped backups to the same local directory share a lock across prefixes. Capped remote backups that use the same `BACKUP_TARGET` and PostgreSQL maintenance database share a PostgreSQL advisory lock, also across prefixes. For remote writers using different databases or no PostgreSQL, point every writer's `BACKUP_LOCK_FILE` to the same file on a shared filesystem that supports `flock`. Apply the same cap to every writer. Use a storage-side quota to include external writers or uploads that bypass these locks.
+
 ### Dump-only PostgreSQL credentials
 
 Create a dedicated login with `BYPASSRLS` and grant it `pg_read_all_data`. Give it `CONNECT` on the maintenance database and each database named in `PG_DATABASES`. Set `BACKUP_PGUSER` and use `BACKUP_PGPASSWORD_FILE` for its password. Limit network access and keep the restore role's write and administrative privileges separate. Set `PG_GLOBALS=false` when cluster roles and grants are managed separately.

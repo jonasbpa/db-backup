@@ -71,7 +71,7 @@ dbb_disk() {
 
 step "backup and restore regressions with fault injection"
 tests_dir=$(cd "$(dirname "$0")" && pwd)
-for regression in marker repair-budget marker-budget latest spaces concurrent; do
+for regression in marker repair-budget marker-budget shared-budget latest spaces concurrent; do
 	docker run --rm --tmpfs /tmp:mode=1777,exec -v "$tests_dir/regressions.sh:/regressions.sh:ro" \
 		"$IMAGE" sh /regressions.sh "$regression"
 done
@@ -433,6 +433,20 @@ done
 rc=0
 dbb "${role_env[@]}" "$IMAGE" backup || rc=$?
 [ "$rc" = 3 ] || fail "the cross-container advisory lock should refuse the run (exit $rc)"
+docker exec "$id-pg" psql -U app -d postgres -Atc \
+	"SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory'" >/dev/null
+
+step "the capped bucket lock covers another prefix using the same PostgreSQL database"
+docker exec -d "$id-pg" psql -U app -d postgres -c \
+	"SELECT pg_advisory_lock(hashtextextended('db-backup:budget:m:backups', 0)); SELECT pg_sleep(60);"
+for _ in $(seq 30); do
+	[ "$(docker exec "$id-pg" psql -U app -d postgres -Atc \
+		"SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted")" -gt 0 ] && break
+	sleep 0.2
+done
+rc=0
+dbb "${role_env[@]}" -e BACKUP_PREFIX=another-prefix -e BACKUP_BUCKET_MAX_BYTES=100000000 "$IMAGE" backup || rc=$?
+[ "$rc" = 3 ] || fail "the bucket lock should refuse the other prefix (exit $rc)"
 docker exec "$id-pg" psql -U app -d postgres -Atc \
 	"SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory'" >/dev/null
 

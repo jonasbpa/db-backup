@@ -21,6 +21,16 @@ export REAL_RCLONE REAL_MV
 export PATH="$fixture/bin:$PATH"
 cat >"$fixture/bin/rclone" <<'STUB'
 #!/bin/sh
+if [ "${BUDGET_RACE:-}" = yes ] && [ "$4" = size ]; then
+	result=$("$REAL_RCLONE" "$@") || exit "$?"
+	touch "$FIXTURE/measured-$BACKUP_PREFIX"
+	for _ in $(seq 30); do
+		[ -e "$FIXTURE/measured-first" ] && [ -e "$FIXTURE/measured-second" ] && break
+		sleep 0.1
+	done
+	printf '%s\n' "$result"
+	exit 0
+fi
 case "$4 ${5:-}" in
 	"rcat $FIXTURE/target/daily/"*.sha256)
 		if [ -n "${RETAINED_MARKER:-}" ] && [ "${5:-}" = "$RETAINED_MARKER" ]; then
@@ -113,6 +123,26 @@ case "$1" in
 		export BACKUP_BUCKET_MAX_BYTES=$((before + bytes))
 		capture
 		[ "$(used)" -eq "$BACKUP_BUCKET_MAX_BYTES" ] || fail "the exact-fit retry used an unexpected byte count"
+		;;
+	shared-budget)
+		cap=$((3 * bytes))
+		for key in "$daily" "$weekly" "$monthly"; do
+			cap=$((cap + $(printf '%s  %s\n' "$sha" "$key" | wc -c)))
+		done
+		mkdir -p "$fixture/second/state"
+		cp -a "$OUTBOX" "$fixture/second/"
+		export BUDGET_RACE=yes BACKUP_BUCKET_MAX_BYTES="$cap"
+		BACKUP_PREFIX=first capture >"$fixture/first.log" 2>&1 &
+		a=$!
+		BACKUP_STAGING="$fixture/second" BACKUP_PREFIX=second capture >"$fixture/second.log" 2>&1 &
+		b=$!
+		successes=0
+		if wait "$a"; then successes=$((successes + 1)); fi
+		if wait "$b"; then successes=$((successes + 1)); fi
+		[ "$(used)" -le "$cap" ] || fail "two prefixes exceeded their shared cap"
+		[ "$successes" -eq 1 ] || fail "expected one successful publisher, got $successes"
+		grep -q 'above BACKUP_BUCKET_MAX_BYTES' "$fixture/first.log" "$fixture/second.log" ||
+			fail "the second writer did not fail at the budget check"
 		;;
 	latest)
 		newer=regress-29990101T000000Z.tar.zst.age
